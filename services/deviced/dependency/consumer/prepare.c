@@ -36,7 +36,7 @@
  * the acquire fails, or after a release has succeeded.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

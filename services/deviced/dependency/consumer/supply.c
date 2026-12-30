@@ -25,7 +25,7 @@
  */
 
 #include <ddk/devices/supply.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include <dependency/consumer/consumer.h>

@@ -20,7 +20,7 @@
 
 #include <ds/mstring.h>
 #include <ds/list.h>
-#include <ddk/capabilities.h>
+#include <ddk/system/capabilities.h>
 
 struct SystemService {
     int            ID;

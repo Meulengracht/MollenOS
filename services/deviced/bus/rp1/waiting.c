@@ -31,7 +31,7 @@
  * every child to DmConsumerWaitingRelease.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <dependency/consumer/consumer.h>
 #include <dependency/owners.h>

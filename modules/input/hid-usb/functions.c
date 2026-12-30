@@ -23,7 +23,7 @@
 #define __TRACE
 
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include "hid.h"
 
@@ -140,7 +140,7 @@ __FillHidDescriptor(
     _Out_ UsbHidDescriptor_t* hidDescriptor)
 {
     enum USBTransferCode status;
-    size_t               length = hidDevice->Base->DeviceContext.configuration_length;
+    size_t               length = hidDevice->Base->DeviceContext.ConfigurationLength;
     uint8_t*             configuration;
     oserr_t              oserr;
 
@@ -160,7 +160,7 @@ __FillHidDescriptor(
         &hidDevice->Base->DeviceContext,
         USBPACKET_DIRECTION_IN,
         USBPACKET_TYPE_GET_DESC,
-        hidDevice->Base->DeviceContext.configuration_index,
+        hidDevice->Base->DeviceContext.ConfigurationIndex,
         USB_DESCRIPTOR_CONFIG,
         0,
         (uint16_t)length,

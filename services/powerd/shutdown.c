@@ -23,9 +23,9 @@
  * POWER_CONTROL capability, which only powerd has.
  */
 
-#include <ddk/power.h>
-#include <ddk/request-wait.h>
-#include <ddk/utils.h>
+#include <ddk/system/power.h>
+#include <ddk/service/request_wait.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/services/lookup.h>

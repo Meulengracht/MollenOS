@@ -18,7 +18,8 @@
 #ifndef __VFS_STORAGE_H__
 #define __VFS_STORAGE_H__
 
-#include <ddk/filesystem.h>
+#include <ddk/fs/filesystem.h>
+#include <ddk/storage/storage.h>
 #include <ds/guid.h>
 #include <ds/list.h>
 #include <ds/mstring.h>

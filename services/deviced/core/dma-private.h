@@ -24,7 +24,7 @@
 #define __DEVICED_DMA_PRIVATE_H__
 
 #include <core/dma.h>
-#include <ddk/dma/attachment.h>
+#include <ddk/dma/manager.h>
 #include <os/types/device.h>
 #include <os/types/dma_attachment.h>
 #include <os/types/time.h>
@@ -332,7 +332,7 @@ DmDeviceStopDma(
  * @param device Registered device that is assigned to this sender.
  * @param requestId Nonzero and increasing with each new request. Must be below UINT64_MAX.
  * @param bindingOut Receives the driver's grant and generation. Only set on success.
- * @param flagsOut Receives the DMA_CONTEXT_* flags (ddk/dma.h) of the device's
+ * @param flagsOut Receives the DMA_CONTEXT_* flags (ddk/dma/dma.h) of the device's
  * route. Only set on success.
  * @return OS_EOK, OS_EBUSY if an earlier request is still live, OS_ECANCELLED if
  * the request was retired or the route is blocked, or an authentication,

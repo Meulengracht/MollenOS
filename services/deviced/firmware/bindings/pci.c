@@ -19,7 +19,7 @@
 //#define __TRACE
 #include <firmware/bindings/pci.h>
 #include <firmware/tree/tree.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

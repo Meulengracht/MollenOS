@@ -256,7 +256,7 @@ does tell a missing clock (bit 1), and gives `OS_ENOENT` for it.
 On a Raspberry Pi the firmware drives the display from boot on. Before
 Vali's display driver programs the scaler, the pixel valves and HDMI, the
 firmware must stop. deviced forwards the display driver's
-`DeviceDisplayStopFirmware` (`ddk/devices/display.h`) to this driver only
+`DeviceDisplayStopFirmware` (`ddk/devices/display_firmware.h`) to this driver only
 for the driver of a prepared scaler (`brcm,bcm2711-hvs` or
 `brcm,bcm2712-hvs`).
 

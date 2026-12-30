@@ -18,7 +18,7 @@
  */
 
 #include <ddk/interrupts/pci.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <event.h>
 #include <gracht/server.h>

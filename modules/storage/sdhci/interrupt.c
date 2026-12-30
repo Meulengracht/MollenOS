@@ -27,7 +27,7 @@
 #define __TRACE
 #include <os/barrier.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "access.h"
 #include "board.h"

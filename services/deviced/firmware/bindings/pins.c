@@ -17,7 +17,7 @@
  * Generic device-tree pin-state decoder. See pins.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/bindings/pins.h>
 #include <string.h>
 

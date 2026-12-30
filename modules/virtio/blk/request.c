@@ -21,7 +21,7 @@
 #include "private.h"
 
 #include <os/barrier.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/types/storage.h>
 #include <stdlib.h>

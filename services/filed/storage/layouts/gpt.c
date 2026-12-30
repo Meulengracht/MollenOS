@@ -21,7 +21,7 @@
 
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/guid.h>
 #include <vfs/gpt.h>
 #include <vfs/storage.h>

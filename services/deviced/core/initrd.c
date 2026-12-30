@@ -21,8 +21,8 @@
 
 //#define __TRACE
 
-#include <ddk/initrd.h>
-#include <ddk/utils.h>
+#include <ddk/system/initrd.h>
+#include <os/syslog.h>
 #include <ds/mstring.h>
 #include <core/configparser.h>
 #include <core/initrd.h>

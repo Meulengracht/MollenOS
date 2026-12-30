@@ -20,8 +20,8 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
+#include <os/types/file.h>
 #include <ds/guid.h>
 #include <os/usched/job.h>
 #include <vfs/storage.h>

@@ -20,7 +20,7 @@
  * (process.c).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <event.h>
 #include <io.h>

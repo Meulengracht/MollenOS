@@ -20,7 +20,7 @@
 #include <firmware/tree/resources.h>
 #include <firmware/bindings/interrupt.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // The first GIC interrupt cell identifies whether the interrupt belongs to a
 // shared peripheral or is private to a processor.

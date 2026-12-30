@@ -18,7 +18,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <bus/pci/device.h>
 #include <bus/pci/config.h>
 #include <bus/pci/host-private.h>

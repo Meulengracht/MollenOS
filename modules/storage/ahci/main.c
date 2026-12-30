@@ -25,8 +25,8 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
-#include <ddk/convert.h>
+#include <os/syslog.h>
+#include <ddk/convert/device.h>
 #include <errno.h>
 #include <ioctl.h>
 #include <ioset.h>

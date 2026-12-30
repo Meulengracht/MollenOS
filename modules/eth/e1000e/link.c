@@ -17,7 +17,7 @@
  * PHY setup, link reads and link changes. See link.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "e1000e.h"

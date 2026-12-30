@@ -18,7 +18,7 @@
  * Device-level DMA description queries and DMA lease management.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <limits.h>
 #include <stdlib.h>
 

@@ -19,7 +19,7 @@
 
 #include <errno.h>
 #include <os/convert/grants.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/context.h>
 #include <os/handle.h>
 #include <os/shm.h>

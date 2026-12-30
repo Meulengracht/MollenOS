@@ -21,7 +21,7 @@
 #include <string.h>
 
 #include <core/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 oserr_t
 DmIoRelease(

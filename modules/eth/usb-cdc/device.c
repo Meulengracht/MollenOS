@@ -22,7 +22,7 @@
  * delivers the answers, never takes that lock (see events.h).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/mstring.h>
 #include <os/usched/usched.h>
 #include <stdlib.h>
@@ -77,7 +77,7 @@ __Adapter(
     return device->Controller;
 }
 
-static usb_device_context_t*
+static UsbDeviceContext_t*
 __Context(
     _In_ UsbCdcAdapter_t* adapter)
 {
@@ -395,7 +395,7 @@ __OpenPipe(
         return status;
     }
 
-    if (isReceive && __Context(adapter)->speed <= USBSPEED_FULL) {
+    if (isReceive && __Context(adapter)->Speed <= USBSPEED_FULL) {
         inFlightMax = USBCDC_IN_FLIGHT_FULL_SPEED_MAX;
     }
 
@@ -718,11 +718,11 @@ __ReadDescription(
     uint8_t*                    bytes = NULL;
     uint16_t                    length = 0;
 
-    code = UsbGetConfigDescriptorBytes(__Context(adapter), __Context(adapter)->configuration_index,
+    code = UsbGetConfigDescriptorBytes(__Context(adapter), __Context(adapter)->ConfigurationIndex,
         &bytes, &length);
     if (code != USBTRANSFERCODE_SUCCESS) {
         ERROR("USB CDC %u: reading configuration %u failed with code %u",
-              __Id(adapter), __Context(adapter)->configuration_index, code);
+              __Id(adapter), __Context(adapter)->ConfigurationIndex, code);
         return OS_EDEVFAULT;
     }
 

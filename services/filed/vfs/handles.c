@@ -16,10 +16,10 @@
  *
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/hashtable.h>
 #include <gracht/server.h>
-#include <ddk/service-caller.h>
+#include <ddk/service/caller.h>
 #include <internal/_tls.h>
 #include <os/grants.h>
 #include <os/handle.h>

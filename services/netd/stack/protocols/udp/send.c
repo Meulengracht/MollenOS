@@ -21,7 +21,7 @@
 #include "udp-private.h"
 #include "../../base/packet/checksum.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 /**

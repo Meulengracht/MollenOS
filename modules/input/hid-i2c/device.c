@@ -64,11 +64,11 @@
  * buffer, the HID core state and DeviceStop.
  */
 
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/device.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>

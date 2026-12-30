@@ -27,7 +27,7 @@
 #include <ddk/interrupts/bus.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include <bus/pci/acpi-node.h>

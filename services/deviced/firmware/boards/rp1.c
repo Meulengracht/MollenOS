@@ -21,7 +21,7 @@
 #include <firmware/bindings/dma.h>
 #include <firmware/bindings/interrupt.h>
 #include <firmware/tree/tree.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 typedef oserr_t (*__Rp1VisitFn)(

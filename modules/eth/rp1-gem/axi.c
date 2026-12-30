@@ -17,7 +17,7 @@
  * AXI settings from firmware and the AMP register. See axi.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "registers.h"
 #include "axi.h"
@@ -59,6 +59,7 @@ Rp1GemAxiDecode(
 {
     Rp1GemAxi_t result = { 0 };
     uint32_t    present;
+    bool        flag;
     oserr_t     status;
 
     status = __ReadByte(node, RP1_GEM_AXI_READ_PIPE_PROPERTY, &result.ReadPipe, &present);
@@ -77,12 +78,12 @@ Rp1GemAxiDecode(
         result.Fields |= RP1_GEM_AXI_WRITE_PIPE;
     }
 
-    status = DeviceFirmwareNodeFlag(node, RP1_GEM_AXI_WRITE_FILL_PROPERTY, &present);
+    status = DeviceFirmwareNodeFlag(node, RP1_GEM_AXI_WRITE_FILL_PROPERTY, &flag);
     if (status != OS_EOK) {
         ERROR("RP1 GEM AXI: property %s must have no value: %u", RP1_GEM_AXI_WRITE_FILL_PROPERTY, status);
         return status;
     }
-    if (present) {
+    if (flag) {
         result.Fields |= RP1_GEM_AXI_WRITE_FILL;
     }
 

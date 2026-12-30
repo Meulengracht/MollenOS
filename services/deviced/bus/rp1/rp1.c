@@ -30,7 +30,7 @@
 #include <bus/pci/dma.h>
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/host.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
 #include <stdlib.h>

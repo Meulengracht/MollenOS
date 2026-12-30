@@ -33,7 +33,7 @@
  *   console image, which makes the next copy.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/shm.h>
 #include <os/time.h>
 

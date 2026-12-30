@@ -98,11 +98,11 @@
 #define __TRACE
 #include <ctt_driver_service_server.h>
 #include <ctt_storage_service_server.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/devices/platform.h>
 #include <ddk/interrupts/pci.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/list.h>
 #include <errno.h>
 #include <event.h>
@@ -552,7 +552,7 @@ __InterruptKindName(
 {
     // A platform host has no PCI mode. It uses its firmware source, on a line
     // the Raspberry Pi 4 slot shares with the Wi-Fi host.
-    if (!object->IsPci) {
+    if (object->BusKind != DeviceInterruptBusPci) {
         return "shared platform";
     }
     switch (DeviceInterruptGetPciMode(object)) {

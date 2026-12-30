@@ -20,7 +20,7 @@
 #define __VFS_MODULE_H__
 
 #include <ds/list.h>
-#include <ddk/filesystem.h>
+#include <ddk/fs/filesystem.h>
 #include <os/osdefs.h>
 #include <os/types/grants.h>
 #include <os/usched/mutex.h>

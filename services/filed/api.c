@@ -22,10 +22,12 @@
 
 //#define __TRACE
 
-#include <ddk/convert.h>
+#include <ddk/fs/convert.h>
+#include <ddk/storage/convert.h>
+#include <os/convert/file.h>
 #include <os/convert/grants.h>
-#include <ddk/utils.h>
-#include <ddk/service-caller.h>
+#include <os/syslog.h>
+#include <ddk/service/caller.h>
 #include <os/grants.h>
 #include <os/types/file.h>
 #include <stdlib.h>

@@ -21,7 +21,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h>
 #include <internal/_tls.h>
 #include <os/handle.h>

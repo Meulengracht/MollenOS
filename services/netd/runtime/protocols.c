@@ -19,7 +19,7 @@
  */
 
 #include "protocols.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // Limits of the neighbor cache (see NetArpConfig_t). Three requests one second

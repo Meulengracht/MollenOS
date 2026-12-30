@@ -32,8 +32,9 @@
  */
 
 #define __TRACE
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <ddk/storage/convert.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/server.h>
 #include <io.h>

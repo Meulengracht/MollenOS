@@ -17,7 +17,7 @@
  * UniMAC reset, address, receive filters and interrupt masks. See mac.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "genet.h"

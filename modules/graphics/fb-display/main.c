@@ -36,9 +36,9 @@
 
 #include <ctt_display_service.h>
 #include <ctt_driver_service_server.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
-#include <ddk/video.h>
+#include <ddk/convert/device.h>
+#include <os/syslog.h>
+#include <ddk/system/video.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>

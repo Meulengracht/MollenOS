@@ -22,9 +22,9 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <usb/convert.h>
 #include <ds/list.h>
 #include <os/usched/cond.h>

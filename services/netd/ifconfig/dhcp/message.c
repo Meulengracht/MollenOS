@@ -24,7 +24,7 @@
 
 #include "client-private.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // Where the fixed fields are, in bytes from the start of the message.

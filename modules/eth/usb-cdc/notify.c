@@ -19,7 +19,7 @@
 
 #include <ctt_usbhost_service_client.h>
 #include <ddk/bufferpool.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <string.h>
@@ -103,7 +103,7 @@ __StorePacket(
 oserr_t
 UsbCdcNotifyStart(
     _In_ UsbCdcNotify_t*              notify,
-    _In_ usb_device_context_t*        deviceContext,
+    _In_ UsbDeviceContext_t*        deviceContext,
     _In_ const struct UsbCdcEndpoint* endpoint)
 {
     usb_endpoint_descriptor_t descriptor = {
@@ -115,7 +115,7 @@ UsbCdcNotifyStart(
         .Interval = endpoint->Interval
     };
     usb_endpoint_descriptor_t* described = &descriptor;
-    struct vali_link_message   message = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
+    struct vali_link_message   message = VALI_MSG_INIT_HANDLE(deviceContext->ControllerDriverId);
     void*                      buffer;
     uuid_t                     transferId;
     oserr_t                    status;
@@ -190,7 +190,7 @@ UsbCdcNotifyStart(
 // Ends the transfer with the given ID. Returns whether its buffer may be freed.
 static bool
 __EndTransfer(
-    _In_ usb_device_context_t*   deviceContext,
+    _In_ UsbDeviceContext_t*   deviceContext,
     _In_ uuid_t                  transferId,
     _In_ enum DeviceRemoveReason reason)
 {
@@ -221,7 +221,7 @@ __EndTransfer(
 void
 UsbCdcNotifyStop(
     _In_ UsbCdcNotify_t*         notify,
-    _In_ usb_device_context_t*   deviceContext,
+    _In_ UsbDeviceContext_t*   deviceContext,
     _In_ enum DeviceRemoveReason reason)
 {
     uuid_t  transferId = UUID_INVALID;
@@ -268,7 +268,7 @@ __EndRecovery(
 void
 UsbCdcNotifyRecover(
     _In_ UsbCdcNotify_t*              notify,
-    _In_ usb_device_context_t*        deviceContext,
+    _In_ UsbDeviceContext_t*        deviceContext,
     _In_ const struct UsbCdcEndpoint* endpoint)
 {
     enum USBTransferCode code;

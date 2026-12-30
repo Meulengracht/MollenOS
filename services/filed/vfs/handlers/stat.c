@@ -16,7 +16,7 @@
  *
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 #include <vfs/storage.h>
 #include <vfs/vfs.h>

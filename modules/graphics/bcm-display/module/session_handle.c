@@ -25,7 +25,7 @@
  *   then stops the display service, because the job calls display-common.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "device.h"
 

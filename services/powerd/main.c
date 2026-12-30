@@ -22,8 +22,8 @@
  *   docs/system-shutdown-design.md.
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <gracht/server.h>
 #include <internal/_utils.h>
 

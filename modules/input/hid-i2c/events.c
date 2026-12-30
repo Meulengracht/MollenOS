@@ -22,7 +22,7 @@
  * would be larger than they are.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/server.h>
 
 #include <ctt_input_service_server.h>

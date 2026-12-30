@@ -17,7 +17,7 @@
  * The \_S5 values and the S5 preparation in deviced. See sleep.h.
  */
 
-#include <ddk/firmware.h>
+#include <ddk/firmware/firmware.h>
 #include <firmware/acpi/acpica.h>
 #include <firmware/acpi/events.h>
 #include <firmware/acpi/namespace.h>

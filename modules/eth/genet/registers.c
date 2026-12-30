@@ -20,7 +20,7 @@
  */
 
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "registers.h"
 

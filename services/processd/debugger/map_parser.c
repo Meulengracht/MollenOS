@@ -25,7 +25,7 @@
 //#define __TRACE
 
 #ifndef __TEST
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #endif
 
 #include <stdlib.h>

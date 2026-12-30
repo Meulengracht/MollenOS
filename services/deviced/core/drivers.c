@@ -27,7 +27,7 @@
 #include <devices.h>
 #include <core/configparser.h>
 #include <core/initrd.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/services/process.h>

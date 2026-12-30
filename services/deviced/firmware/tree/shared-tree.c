@@ -18,8 +18,8 @@
  * it once during startup, the startup result, and the release at shutdown.
  */
 
-#include <ddk/firmware.h>
-#include <ddk/utils.h>
+#include <ddk/firmware/firmware.h>
+#include <os/syslog.h>
 
 #include <firmware/tree/shared-tree.h>
 

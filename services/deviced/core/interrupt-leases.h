@@ -33,7 +33,7 @@
 #ifndef __DEVICED_CORE_INTERRUPT_LEASES_H__
 #define __DEVICED_CORE_INTERRUPT_LEASES_H__
 
-#include <ddk/types/interrupt-source.h>
+#include <ddk/types/interrupt_source.h>
 #include <os/osdefs.h>
 
 /**

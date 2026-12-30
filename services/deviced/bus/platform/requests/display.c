@@ -24,7 +24,7 @@
  * only the driver of the scaler may ask.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/tree/reader.h>
 #include <firmware/tree/tree.h>
 

@@ -22,7 +22,7 @@
 
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "hid.h"
 #include <internal/_utils.h>
 #include <usb/usb.h>
@@ -332,7 +332,7 @@ HIDDeviceSetup(
     hidDevice->BufferSize = HID_INTERRUPT_BUFFER_SIZE;
 
     // Subscripe to the usb controller for events
-    __SubscribeToController(hidDevice->Base->DeviceContext.controller_driver_id);
+    __SubscribeToController(hidDevice->Base->DeviceContext.ControllerDriverId);
 
     // Install interrupt pipe
     UsbTransferInitialize(
@@ -412,7 +412,7 @@ HIDDeviceStop(
         BufferPoolFree(UsbRetrievePool(), hidDevice->Buffer);
     }
     hidDevice->Buffer = NULL;
-    __UnsubscribeToController(hidDevice->Base->DeviceContext.controller_driver_id);
+    __UnsubscribeToController(hidDevice->Base->DeviceContext.ControllerDriverId);
 }
 
 void

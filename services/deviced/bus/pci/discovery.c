@@ -31,9 +31,9 @@
 
 //#define __TRACE
 
-#include <ddk/acpi.h>
-#include <ddk/firmware.h>
-#include <ddk/utils.h>
+#include <ddk/firmware/acpi.h>
+#include <ddk/firmware/firmware.h>
+#include <os/syslog.h>
 
 #include <bus/pci/discovery-private.h>
 #include <bus/pci/discovery.h>

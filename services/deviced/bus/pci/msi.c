@@ -19,7 +19,7 @@
 //#define __TRACE
 
 #include <bus/pci/msi.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // Shared PCI register values.

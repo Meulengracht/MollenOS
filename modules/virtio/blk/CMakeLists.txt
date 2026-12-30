@@ -10,7 +10,6 @@ include_directories (
     ${CMAKE_BINARY_DIR}/protocols
     ${CMAKE_CURRENT_BINARY_DIR}
     ../../../librt/libgracht/include
-    ../../../librt/libddk/include
     ../../../librt/libds/include
     ../../../librt/libc/include
 )

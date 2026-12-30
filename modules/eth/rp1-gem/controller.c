@@ -26,10 +26,10 @@
  */
 
 #include <ddk/devices/clock.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/platform.h>
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "rp1-gem.h"

@@ -37,8 +37,8 @@
 #include <bus/acpi/bus-log.h>
 #include <bus/acpi/device.h>
 #include <core/publication.h>
-#include <ddk/firmware.h>
-#include <ddk/utils.h>
+#include <ddk/firmware/firmware.h>
+#include <os/syslog.h>
 #include <firmware/acpi/devices.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,7 +97,7 @@ static oserr_t
 __PublishRoot(void)
 {
     DmDeviceRegistration_t registration = { .Kind = DmDeviceDescriptionGeneric };
-    Device_t               root = { .Length = sizeof(Device_t), .ParentId = UUID_INVALID };
+    Device_t               root = { .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t), .ParentId = UUID_INVALID };
     oserr_t                status;
 
     registration.Description = &root;

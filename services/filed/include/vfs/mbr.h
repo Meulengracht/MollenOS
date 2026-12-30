@@ -25,7 +25,7 @@
 #define _DISK_LAYOUT_MBR_H_
 
 #include <os/osdefs.h>
-#include <ddk/filesystem.h>
+#include <ddk/fs/filesystem.h>
 #include "storage.h"
 
 /* MBR Definitions 

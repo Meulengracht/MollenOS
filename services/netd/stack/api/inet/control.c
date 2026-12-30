@@ -23,7 +23,7 @@
 
 #include "inet-private.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // The offsets that inet-private.h names for struct sockaddr_in are checked

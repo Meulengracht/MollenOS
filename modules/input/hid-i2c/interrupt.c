@@ -19,8 +19,8 @@
  */
 
 #include <ddk/devices/device.h>
-#include <ddk/types/interrupt-source.h>
-#include <ddk/utils.h>
+#include <ddk/types/interrupt_source.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <event.h>
 #include <gracht/server.h>

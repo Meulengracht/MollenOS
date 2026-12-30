@@ -23,7 +23,7 @@
 #ifndef __RPI_FIRMWARE_FIRMWARE_H__
 #define __RPI_FIRMWARE_FIRMWARE_H__
 
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/io.h>
 #include <os/osdefs.h>
 #include <os/usched/mutex.h>

@@ -20,7 +20,7 @@
  * sealing. See packet.h for the rules of each operation.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "packet-private.h"

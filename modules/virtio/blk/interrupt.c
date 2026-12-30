@@ -20,7 +20,7 @@
 #include <ddk/interrupts/pci.h>
 #include "private.h"
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <event.h>
 #include <io.h>
 #include <ioctl.h>

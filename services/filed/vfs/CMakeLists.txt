@@ -1,7 +1,9 @@
 if (__BUILD_UNIT_TESTS)
     set (VFS_INCLUDES
             ${CMAKE_SOURCE_DIR}/librt/libgracht/include
-            ${CMAKE_SOURCE_DIR}/librt/libddk/include
+            ${CMAKE_SOURCE_DIR}/librt/libddk/system/include
+            ${CMAKE_SOURCE_DIR}/librt/libddk/fs/include
+            ${CMAKE_SOURCE_DIR}/librt/libddk/storage/include
             ${CMAKE_SOURCE_DIR}/librt/libds/include
             ${CMAKE_SOURCE_DIR}/librt/libos/include
             ../include
@@ -30,4 +32,4 @@ set_target_properties (filed-vfs
         PROPERTIES
         COMPILE_FLAGS "-Wno-address-of-packed-member"
 )
-target_link_libraries(filed-vfs PUBLIC filed-vfs-handlers)
+target_link_libraries(filed-vfs PUBLIC filed-vfs-handlers ddk-fs-headers)

@@ -50,7 +50,7 @@
 #include "tcp-private.h"
 #include "../../base/packet/checksum.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // The completion cookie of a segment: the slot of its record in the low 31

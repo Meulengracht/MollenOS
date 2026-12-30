@@ -102,7 +102,7 @@ deviced runs the one AML interpreter of the system. The kernel runs no AML
 | `pci-routing.c` | `_PRT` and the link devices of PCI interrupt routes. On x86 a link that firmware set up keeps its IRQ, and every other link gets the IRQ with the lowest penalty, as Linux's `pci_link.c` picks it. |
 | `pci-config.c` | PCI configuration space for AML. An access goes through the registered PCI host that covers the bus. Without such a host it registers and maps one page of the ECAM window from the MCFG as device I/O, for that access only, and on x86 it uses the legacy ports when the MCFG does not cover the bus. Refuses every access once the caller of the namespace load gave up. |
 | `devices.c`, `devices.h` | The namespace walk of the ACPI device bus (`AcpiNamespaceListDevices` queues it on the AML thread). It reads the path, `_STA`, `_HID`, `_CID`, `_UID`, `_ADR` and `_DEP` of each device, the `_CRS` of a device that may be the SPCR or DBG2 console, and gives each device its role. `devices.h` holds no ACPICA, so the bus can include it. |
-| `evaluate.c`, `evaluate.h` | Evaluates one object of a device for the device's driver (`OSIOCTLREQUEST_ACPI_EVALUATE`, `ddk/devices/acpi-evaluate.h`). `AcpiEvaluateCheckRequest` checks the name and the packed arguments before the AML thread is asked. `AcpiNamespaceEvaluate` (`namespace.c`) queues the evaluation with a deadline of 5 seconds. On the AML thread `AcpiEvaluateRun` finds the object, runs it and packs the result. `evaluate.h` holds no ACPICA, so the bus can include it. |
+| `evaluate.c`, `evaluate.h` | Evaluates one object of a device for the device's driver (`OSIOCTLREQUEST_ACPI_EVALUATE`, `ddk/devices/acpi_evaluate.h`). `AcpiEvaluateCheckRequest` checks the name and the packed arguments before the AML thread is asked. `AcpiNamespaceEvaluate` (`namespace.c`) queues the evaluation with a deadline of 5 seconds. On the AML thread `AcpiEvaluateRun` finds the object, runs it and packs the result. `evaluate.h` holds no ACPICA, so the bus can include it. |
 | `acpica.h` | The ACPICA headers as deviced includes them (`acpi.h` and the userspace platform header `acvaliu.h`). |
 
 CMake builds these files in every build with ACPI support
@@ -151,7 +151,7 @@ runs the walk and the bus with the real ACPICA.
 
 A driver of an ACPI device can ask for one object of its own device to be
 evaluated (`OSIOCTLREQUEST_ACPI_EVALUATE`, with the calls of
-`ddk/devices/acpi-evaluate.h`). This replaced, on 2026-12-21, the plan of
+`ddk/devices/acpi_evaluate.h`). This replaced, on 2026-12-21, the plan of
 reading every value a driver needs in the walk (I7 and I11 of
 docs/acpi-input-design.md). The I2C HID driver evaluates the HID over I2C
 `_DSM` of its device with it, and the GENI I2C driver `CLKD`. The walk reads

@@ -45,7 +45,7 @@
 #include <ddk/io.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/pci.h>
-#include <ddk/pci/mcfg.h>
+#include <pci-mcfg.h>
 #include <os/syslog.h>
 
 // Bytes of configuration space of one PCI function in an ECAM window.
@@ -110,7 +110,7 @@ AcpiPciInitializeConfig(void)
         return;
     }
 
-    oserr = __PciValidateMcfg(table, table->Length);
+    oserr = PciValidateMcfg(table, table->Length);
     if (oserr != OS_EOK) {
         ERROR("ACPI PCI: invalid MCFG (%u); configuration access disabled", oserr);
         g_pciMcfgState = __McfgInvalid;
@@ -412,7 +412,7 @@ AcpiPciConfig(
     }
 
     if (g_pciMcfgState == __McfgValid) {
-        entry = __PciFindMcfg(g_pciMcfg, id->Segment, id->Bus, id->Bus);
+        entry = PciFindMcfg(g_pciMcfg, id->Segment, id->Bus, id->Bus);
     }
 
     if (entry != NULL) {

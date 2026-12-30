@@ -25,7 +25,7 @@
 //#define __TRACE
 
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/barrier.h>
 #include <os/device.h>
 #include "uhci.h"
@@ -159,12 +159,11 @@ HCIControllerCreate(
 
     // Switch from BIOS control to the driver and enable PCI interrupts.
     ioctlValue = 0x2000;
-    oserr = DeviceIoctlEx(
+    oserr = DeviceBusWriteConfig(
         controller->Base.Device->Id,
-        DEVICEMANAGER_IOCTL_EXT_WRITE,
         UHCI_USBLEGEACY,
-        &ioctlValue,
-        2
+        2,
+        ioctlValue
     );
     if (oserr != OS_EOK) {
         return NULL;
@@ -173,12 +172,11 @@ HCIControllerCreate(
     // Clear the Intel-specific register on Intel controllers.
     if (controller->Base.Device->VendorId == 0x8086) {
         ioctlValue = 0x00;
-        oserr = DeviceIoctlEx(
+        oserr = DeviceBusWriteConfig(
             controller->Base.Device->Id,
-            DEVICEMANAGER_IOCTL_EXT_WRITE,
             UHCI_USBRES_INTEL,
-            &ioctlValue,
-            1
+            1,
+            ioctlValue
         );
         if (oserr != OS_EOK) {
             return NULL;
@@ -284,10 +282,14 @@ UhciStart(
     }
 
     // Wait for controller to start
-    WaitForConditionWithFault(cmd,
-        (UhciRead16(Controller, UHCI_REGISTER_STATUS) & UHCI_STATUS_HALTED) == 0,
-                              100, 10
-    );
+    cmd = 1;
+    for (unsigned int attempt = 0; attempt < 100; attempt++) {
+        if ((UhciRead16(Controller, UHCI_REGISTER_STATUS) & UHCI_STATUS_HALTED) == 0) {
+            cmd = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     return (cmd == 0) ? OS_EOK : OS_ETIMEOUT;
 }
 
@@ -303,8 +305,14 @@ UhciStop(
 
     // Clearing RUN requests a stop. Wait for HALTED before freeing DMA memory,
     // since the last bus transaction must finish first.
-    WaitForConditionWithFault(hung,
-        (UhciRead16(controller, UHCI_REGISTER_STATUS) & UHCI_STATUS_HALTED) != 0, 100, 1);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 100; attempt++) {
+        if ((UhciRead16(controller, UHCI_REGISTER_STATUS) & UHCI_STATUS_HALTED) != 0) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 1 * NSEC_PER_MSEC }, NULL);
+    }
     if (hung) {
         WARNING("UHCI: controller did not halt; keeping DMA resources");
         return OS_ETIMEOUT;
@@ -324,7 +332,14 @@ UhciReset(
     UhciWrite16(Controller, UHCI_REGISTER_COMMAND, UHCI_COMMAND_HCRESET);
 
     // Wait for the controller to clear HCRESET.
-    WaitForConditionWithFault(tmp, (UhciRead16(Controller, UHCI_REGISTER_COMMAND) & UHCI_COMMAND_HCRESET) == 0, 100, 25);
+    tmp = 1;
+    for (unsigned int attempt = 0; attempt < 100; attempt++) {
+        if ((UhciRead16(Controller, UHCI_REGISTER_COMMAND) & UHCI_COMMAND_HCRESET) == 0) {
+            tmp = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 25 * NSEC_PER_MSEC }, NULL);
+    }
     if (tmp == 1) {
         WARNING("UHCI: Reset signal is still active..");
         thrd_sleep(&(struct timespec) { .tv_nsec = 200 * NSEC_PER_MSEC }, NULL); // give it another try

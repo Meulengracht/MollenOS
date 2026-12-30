@@ -16,7 +16,7 @@
  */
 
 #define __need_minmax
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/shm.h>
 #include <stddef.h>

@@ -15,9 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <ddk/convert.h>
+#include <ddk/fs/convert.h>
 #include <os/convert/grants.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>
 #include <internal/_utils.h>

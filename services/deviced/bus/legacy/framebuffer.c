@@ -32,8 +32,8 @@
 
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
-#include <ddk/video.h>
+#include <os/syslog.h>
+#include <ddk/system/video.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -73,6 +73,7 @@ __InstallFramebuffer(void)
     }
 
     device->Base.ParentId  = UUID_INVALID;
+    device->Base.Kind      = DeviceDescriptionBus;
     device->Base.Length    = sizeof(BusDevice_t);
     device->Base.VendorId  = PCI_FIXED_VENDORID;
     device->Base.ProductId = PCI_FRAMEBUFFER_DEVICEID;

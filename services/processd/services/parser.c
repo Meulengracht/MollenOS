@@ -18,8 +18,8 @@
 //#define __TRACE
 
 #include <discover.h>
-#include <ddk/capabilities.h>
-#include <ddk/utils.h>
+#include <ddk/system/capabilities.h>
+#include <os/syslog.h>
 #include <yaml/yaml.h>
 
 /**

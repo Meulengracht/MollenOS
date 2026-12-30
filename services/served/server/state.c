@@ -17,7 +17,7 @@
  */
 
 #include <cjson.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/usched/mutex.h>
 #include <served/state.h>

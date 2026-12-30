@@ -23,7 +23,7 @@
 //#define __TRACE
 
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <ddk/usb-hci/manager.h>
 #include "ehci.h"

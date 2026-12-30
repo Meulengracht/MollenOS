@@ -23,7 +23,7 @@
  */
 
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <string.h>
 

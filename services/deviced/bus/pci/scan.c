@@ -35,7 +35,7 @@
 #include <bus/pci/strings.h>
 #include <firmware/bindings/pci.h>
 #include <ddk/devices/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 #define DEVICE_IS_PCI_BRIDGE(device) ((device)->Header->Class == PCI_CLASS_BRIDGE && (device)->Header->Subclass == PCI_BRIDGE_SUBCLASS_PCI)

@@ -23,7 +23,7 @@
  * the pool.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "session-private.h"
 
 static bool

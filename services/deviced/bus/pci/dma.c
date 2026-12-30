@@ -18,7 +18,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/types/acpi_pci.h>
 #include <string.h>
 

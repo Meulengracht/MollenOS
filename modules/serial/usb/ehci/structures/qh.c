@@ -18,7 +18,7 @@
 //#define __TRACE
 #define __need_minmax
 #include <os/mollenos.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "../ehci.h"
 #include <assert.h>
 #include <string.h>

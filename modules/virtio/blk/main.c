@@ -25,10 +25,11 @@
 #define __TRACE
 #include "private.h"
 
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <os/handle.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <ddk/storage/convert.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <io.h>
 #include <ioctl.h>

@@ -20,7 +20,7 @@
  */
 
 #include "runtime-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // Records of the bridge for received buffers and for frames on their way out.

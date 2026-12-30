@@ -19,7 +19,7 @@
  *
  * This module has no dependency on the IPC transport itself. That keeps it
  * easy to drive either from the Gracht client loop or directly from host tests.
- * It logs why a session fails or is quarantined through ddk/utils.h, which the
+ * It logs why a session fails or is quarantined through os/syslog.h, which the
  * host tests replace with a log capture.
  *
  * How the files fit together:

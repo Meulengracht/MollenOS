@@ -45,7 +45,7 @@
  * count stay one unit.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <dependency/controller/calls.h>
 #include <dependency/controller/record.h>

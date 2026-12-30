@@ -26,7 +26,7 @@
 #include "ports.h"
 #include "../../base/util/indexlist.h"
 #include "../../base/util/slot.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

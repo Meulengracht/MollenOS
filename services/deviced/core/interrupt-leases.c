@@ -21,7 +21,7 @@
 
 #include <core/interrupt-leases.h>
 #include <ddk/interrupts/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // OS_EBUSY tells the caller that the lease is unchanged and that it may simply
 // retry. Once DeviceInterruptBusAttach has run with a lease in place, the lease

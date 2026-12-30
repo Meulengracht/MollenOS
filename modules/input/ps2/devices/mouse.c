@@ -23,7 +23,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <io.h>
 #include "mouse.h"
 #include <gracht/link/vali.h>

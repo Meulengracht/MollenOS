@@ -20,7 +20,7 @@
 
 #define __need_minmax
 #include <assert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/barrier.h>
 #include <string.h>
 #include <stdlib.h>

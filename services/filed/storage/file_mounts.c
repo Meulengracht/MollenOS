@@ -22,7 +22,7 @@
 
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/list.h>
 #include <os/usched/mutex.h>
 #include <stdlib.h>

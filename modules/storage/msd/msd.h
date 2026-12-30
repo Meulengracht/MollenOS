@@ -29,7 +29,7 @@
 #include <ddk/devices/device.h>
 #include <ddk/devices/usb.h>
 #include <usb/usb.h>
-#include <ddk/storage.h>
+#include <ddk/storage/storage.h>
 #include <os/usched/mutex.h>
 
 #include <sys_storage_service.h>

@@ -18,7 +18,7 @@
 //#define __TRACE
 //#define __DIAGNOSE
 #define __need_minmax
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/barrier.h>
 #include <limits.h>
 #include "uhci.h"

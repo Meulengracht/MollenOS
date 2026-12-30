@@ -19,7 +19,7 @@
  * of render.c and the session handle calls of session_handle.c.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/time.h>
 
 #include "device.h"

@@ -17,7 +17,7 @@
  * RP1 GPIO and pin-state block ("raspberrypi,rp1-gpio"). See gpio.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "gpio.h"

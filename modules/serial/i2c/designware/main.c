@@ -19,10 +19,10 @@
  * library (modules/serial/i2c/common) serves the I2C contract.
  */
 
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/device.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ioset.h>
 
 #include <ctt_driver_service_server.h>

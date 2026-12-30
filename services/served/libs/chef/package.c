@@ -20,7 +20,7 @@
 #include <chef/utils_vafs.h>
 #include <errno.h>
 #include <vafs/reader.h>
-#include <ddk/initrd.h>
+#include <ddk/system/initrd.h>
 #include <zstd.h>
 #include <stdlib.h>
 #include <string.h>

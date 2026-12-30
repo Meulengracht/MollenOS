@@ -26,7 +26,7 @@
 //#define __TRACE
 #define __need_minmax
 #include <assert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "manager.h"
 #include "dispatch.h"
 #include <string.h>

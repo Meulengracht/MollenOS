@@ -17,7 +17,7 @@
  * Stub for Broadcom PCI host creation in builds without Raspberry Pi support.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <bus/pci/hosts/broadcom/bcm.h>
 
 oserr_t

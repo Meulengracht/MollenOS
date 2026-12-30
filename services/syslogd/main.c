@@ -29,8 +29,8 @@
  *   server loop. They only hand the event to serial.c or screen.c.
  */
 
-#include <ddk/service.h>
-#include <ddk/service-caller.h>
+#include <ddk/service/service.h>
+#include <ddk/service/caller.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/syslog.h>

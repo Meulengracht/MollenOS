@@ -36,7 +36,7 @@ from those pools without calling the general-purpose allocator.
 | `services/netd/stack/base/util/nettime.h` | The "no deadline" time value. |
 | `services/netd/stack/base/util/slot.h`, `slot.c` | The "no slot" value, the generation rules that every table of records shares, and the slot table, which holds the records and their slots for the interface table, the address table, the neighbor cache and the timer queue. The packet descriptors and the storage records keep their own generations and use the free list, which the slot table is built on too. |
 | `services/netd/stack/base/util/indexlist.h`, `indexlist.c` | Lists of record indices, used by the port tables of the transports and the return list of external storage. |
-| `librt/libddk/include/ddk/byteorder.h` | Reading and writing 16-bit and 32-bit numbers in network byte order. The drivers use the same helpers, so the header is part of the DDK. |
+| `librt/libddk/system/include/ddk/byteorder.h` | Reading and writing 16-bit and 32-bit numbers in network byte order. The drivers use the same helpers, so the header is part of the DDK. |
 | `services/netd/stack/base/util/gate.h` | A count of the threads inside an object plus a closed bit, used by shutdown. |
 | `services/netd/stack/base/util/timer.h`, `timer.c` | Fixed-capacity deadline heap with cancellation. |
 | `services/netd/stack/base/util/scheduler.h`, `scheduler.c` | Bounded ready queues, quotas and deterministic work selection. |

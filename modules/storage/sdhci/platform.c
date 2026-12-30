@@ -25,9 +25,9 @@
 #include <ddk/devices/clock.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/platform.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/supply.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -420,7 +420,7 @@ __PowerOn(
     // __SelectSignalVoltage, so the card never sees its supply while the
     // I/O lines run at another level.
     if (__HasSupply(platform, SD_FIRMWARE_SUPPLY_VMMC)) {
-        status = DeviceSupplySetState(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, 1);
+        status = DeviceSupplySetState(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, true);
         if (status != OS_EOK) {
             ERROR("SDHCI %u: switching %s on failed: %u", platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, status);
             return status;
@@ -441,7 +441,7 @@ __PowerOff(
         return OS_EOK;
     }
 
-    status = DeviceSupplySetState(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, 0);
+    status = DeviceSupplySetState(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, false);
     if (status == OS_ENOTSUPPORTED) {
         // An always-on supply, as a soldered eMMC device can have. The card
         // keeps its power, so card setup starts from CMD0 without a power

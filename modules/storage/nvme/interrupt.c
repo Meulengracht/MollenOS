@@ -28,7 +28,7 @@
 #define __TRACE
 #include <ddk/interrupts/pci.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <event.h>
 #include <gracht/server.h>
 #include <io.h>

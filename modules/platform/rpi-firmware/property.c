@@ -18,7 +18,7 @@
  * answers. See property.h for the message layout.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "property.h"
 

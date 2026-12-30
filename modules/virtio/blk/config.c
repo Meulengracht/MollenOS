@@ -20,7 +20,7 @@
 #define __TRACE
 #include "private.h"
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stddef.h>
 
 #define VIRTIO_BLK_CONFIG_CAPACITY 0

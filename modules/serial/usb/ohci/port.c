@@ -17,7 +17,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/usb-hci/hci.h>
 #include "ohci.h"
 #include <threads.h>
@@ -70,9 +70,16 @@ HCIPortReset(
     WRITE_VOLATILE(OhciCtrl->Registers->HcRhPortStatus[Index], OHCI_PORT_RESET);
 
     // Wait for the controller to clear the reset bit, with a timeout.
-    WaitForCondition(
-        (READ_VOLATILE(OhciCtrl->Registers->HcRhPortStatus[Index]) & OHCI_PORT_RESET) == 0,
-        200, 10, "Failed to reset device on port %i\n", Index);
+    for (unsigned int attempt = 0; attempt < 200; attempt++) {
+        if ((READ_VOLATILE(OhciCtrl->Registers->HcRhPortStatus[Index]) & OHCI_PORT_RESET) == 0) {
+            break;
+        }
+        if (attempt + 1 == 200) {
+            WARNING("Failed to reset device on port %i\n", Index);
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
 
     // Try to enable the port even if the reset timed out.
     // If power is controlled per port, set the power bit as well.
@@ -149,8 +156,14 @@ HCIPortDisable(
 
     // Writing a one to bit 0 of the port register clears PortEnableStatus.
     WRITE_VOLATILE(legacy->Registers->HcRhPortStatus[index], OHCI_PORT_CONNECTED);
-    WaitForConditionWithFault(fault,
-        !(READ_VOLATILE(legacy->Registers->HcRhPortStatus[index]) & OHCI_PORT_ENABLED), 10, 1);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 10; attempt++) {
+        if (!(READ_VOLATILE(legacy->Registers->HcRhPortStatus[index]) & OHCI_PORT_ENABLED)) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 1 * NSEC_PER_MSEC }, NULL);
+    }
     return fault ? OS_ETIMEOUT : OS_EOK;
 }
 

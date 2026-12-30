@@ -19,7 +19,7 @@
  * what is supported.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/bindings/regulators.h>
 #include <string.h>
 

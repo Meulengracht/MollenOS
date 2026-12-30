@@ -18,7 +18,7 @@
 //#define __TRACE
 //#define __DUMP
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/memory.h>
 #include <module.h>
 #include "private.h"

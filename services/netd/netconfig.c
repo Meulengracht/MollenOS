@@ -21,7 +21,7 @@
  * sends no messages.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include <sys_netconfig_service_server.h>

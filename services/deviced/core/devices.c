@@ -29,8 +29,8 @@
 #include <ddk/devices/acpi.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/resources.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/usched/job.h>

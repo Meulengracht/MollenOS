@@ -20,7 +20,7 @@
 #define __DEVICED_RP1_RUNTIME_H__
 
 #include <bus/rp1/bus.h>
-#include <ddk/types/interrupt-source.h>
+#include <ddk/types/interrupt_source.h>
 
 /**
  * @brief Prepare shared hardware after descriptions are registered and the host

@@ -22,7 +22,7 @@
 
 #define __TRACE
 #include <ddk/devices/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "variants/standard.h"
 #include "controller.h"
@@ -42,12 +42,11 @@ __ReadSlotInformation(
 
     // The slot information byte is in PCI configuration space, not in the
     // register window, so it is read through deviced.
-    status = DeviceIoctlEx(
+    status = DeviceBusReadConfig(
         controller->Device->Id,
-        DEVICEMANAGER_IOCTL_EXT_READ,
         SDHCI_PCI_SLOT_INFO,
-        &value,
-        sizeof(uint8_t)
+        sizeof(uint8_t),
+        &value
     );
     if (status != OS_EOK) {
         ERROR("SDHCI %u: reading the PCI slot information failed: %u",

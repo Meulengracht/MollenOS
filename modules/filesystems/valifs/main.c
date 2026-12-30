@@ -18,13 +18,14 @@
 #define __TRACE
 
 #define __need_quantity
-#include <ddk/utils.h>
-#include <ddk/service.h>
+#include <os/syslog.h>
+#include <ddk/service/service.h>
 #include <ddk/fs/common.h>
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>
 #include <internal/_utils.h>
 #include <os/handle.h>
+#include <os/mollenos.h>
 #include <os/services/process.h>
 #include <os/services/file.h>
 #include <os/shm.h>

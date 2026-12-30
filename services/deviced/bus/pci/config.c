@@ -28,7 +28,7 @@
 #include <bus/pci/config.h>
 #include <bus/pci/host-private.h>
 #include <bus/pci/device.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stddef.h>
 
 static int

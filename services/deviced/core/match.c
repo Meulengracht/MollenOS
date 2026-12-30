@@ -23,7 +23,7 @@
 
 #include <ddk/devices/acpi.h>
 #include <ddk/devices/platform.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "drivers-private.h"

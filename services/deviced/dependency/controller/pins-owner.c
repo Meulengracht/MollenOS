@@ -27,7 +27,7 @@
  * reservations, because no operation runs then.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

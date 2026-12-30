@@ -19,7 +19,7 @@
  * pci.h.
  */
 
-#include <ddk/firmware.h>
+#include <ddk/firmware/firmware.h>
 #include <firmware/acpi/pci.h>
 #include <os/syslog.h>
 #include <string.h>

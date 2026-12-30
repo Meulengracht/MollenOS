@@ -20,7 +20,7 @@
 
 #include "ethernet.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // Where the fields are in an Ethernet II header, in bytes from its start.

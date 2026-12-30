@@ -26,7 +26,7 @@
  * inside the call.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_shm_transfer.h>

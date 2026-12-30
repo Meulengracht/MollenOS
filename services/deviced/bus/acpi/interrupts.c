@@ -59,8 +59,8 @@
 
 #include <bus/acpi/device.h>
 #include <ddk/interrupts/bus.h>
-#include <ddk/types/interrupt-source.h>
-#include <ddk/utils.h>
+#include <ddk/types/interrupt_source.h>
+#include <os/syslog.h>
 #include <os/types/interrupt_controller.h>
 
 // Asks the kernel which controller has the line of an interrupt, and which flags the

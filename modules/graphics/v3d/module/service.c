@@ -31,7 +31,7 @@
  *   (session_handle.c).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "device.h"
 

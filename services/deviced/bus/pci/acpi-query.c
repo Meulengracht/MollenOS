@@ -18,7 +18,7 @@
  */
 
 #include <bus/pci/acpi-query.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #if defined(__OSCONFIG_ACPI_SUPPORT)
 #include <firmware/acpi/evaluate.h>

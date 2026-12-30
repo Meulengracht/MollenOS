@@ -17,7 +17,7 @@
  * Checks and conversion of the ring 16 done thresholds. See thresholds.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "registers.h"
 #include "thresholds.h"

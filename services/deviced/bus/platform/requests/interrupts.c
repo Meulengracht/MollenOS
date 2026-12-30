@@ -27,9 +27,9 @@
  */
 
 #include <os/types/interrupt_controller.h>
-#include <ddk/types/interrupt-source.h>
+#include <ddk/types/interrupt_source.h>
 #include <ddk/interrupts/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/bindings/interrupt.h>
 #include <string.h>
 

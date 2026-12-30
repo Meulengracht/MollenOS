@@ -18,8 +18,8 @@
  * drivers/i2c/busses/i2c-designware-common.c and -master.c.
  */
 
-#include <ddk/devices/acpi-evaluate.h>
-#include <ddk/utils.h>
+#include <ddk/devices/acpi_evaluate.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 #include "registers.h"

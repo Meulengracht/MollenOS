@@ -25,7 +25,7 @@
 
 #include <firmware/bindings/controllers.h>
 #include <firmware/bindings/gpio.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/tree/decode-log.h>
 #include <string.h>
 

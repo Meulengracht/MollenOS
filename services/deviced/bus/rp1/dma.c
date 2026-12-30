@@ -23,7 +23,7 @@
 #include <bus/rp1/bus.h>
 #include <bus/rp1/rp1.h>
 #include <bus/pci/device.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 oserr_t
 Rp1GetDmaDescription(

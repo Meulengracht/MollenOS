@@ -24,7 +24,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "../uhci.h"
 
 static void

@@ -23,7 +23,7 @@
 #include <firmware/bindings/pci.h>
 #include <firmware/tree/resources.h>
 #include <firmware/tree/tree.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // Known PCI hosts sometimes omit device_type = "pci". Fall back to the
 // compatible-string check used during PCI host enumeration.

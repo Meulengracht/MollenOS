@@ -48,8 +48,8 @@
 #endif
 #include "devices.h"
 #include "drivers.h"
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/usched/job.h>

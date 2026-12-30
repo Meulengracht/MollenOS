@@ -49,8 +49,8 @@
 
 #include <ctt_i2c_service_client.h>
 #include <ddk/devices/connections.h>
-#include <ddk/request-wait.h>
-#include <ddk/utils.h>
+#include <ddk/service/request_wait.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_shm_transfer.h>

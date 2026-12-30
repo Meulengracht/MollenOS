@@ -36,7 +36,7 @@ typedef struct UsbHub UsbHub_t;
  * @brief USB context, descriptor fields and identity strings for a connected device.
  */
 typedef struct UsbPortDevice {
-    usb_device_context_t Base;
+    UsbDeviceContext_t Base;
 
     // The device descriptor as the device sent it. A later read tells whether
     // the same device is still on the port.

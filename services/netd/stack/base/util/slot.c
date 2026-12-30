@@ -20,7 +20,7 @@
  */
 
 #include "slot.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 // Finds the link field of a record, which holds the next free slot.

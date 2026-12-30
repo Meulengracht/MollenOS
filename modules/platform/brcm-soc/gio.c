@@ -40,7 +40,7 @@
  * deviced, so these functions are safe in a GPIO request handler.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "gio.h"

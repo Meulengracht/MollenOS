@@ -25,7 +25,7 @@
  */
 
 #include "core-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 /**
  * What the stack offers to a module.

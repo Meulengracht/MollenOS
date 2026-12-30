@@ -19,7 +19,7 @@
  *   the boot framebuffer or an image of a display driver.
  */
 
-#include <ddk/video.h>
+#include <ddk/system/video.h>
 #include <os/syslog.h>
 #include <os/usched/mutex.h>
 #include <stdio.h>

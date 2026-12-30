@@ -61,7 +61,7 @@
  * each has its own state, its own lock rules and its own unload step.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <internal/_tls.h>
 
 #include "device.h"

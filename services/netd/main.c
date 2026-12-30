@@ -35,8 +35,8 @@
 //#define __TRACE
 
 #include <internal/_utils.h>
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <stdlib.h>
 

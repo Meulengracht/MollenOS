@@ -27,7 +27,7 @@
  */
 
 #include "core-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // The kinds of work of the stack worker, in the order they run within a round

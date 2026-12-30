@@ -835,6 +835,7 @@ __VisitDevice(
         return AE_CTRL_TERMINATE;
     }
     node->Handle = handle;
+    node->Description.Base.Kind   = DeviceDescriptionAcpi;
     node->Description.Base.Length = sizeof(AcpiDevice_t);
     node->Description.Version = ACPI_DEVICE_VERSION;
     __FindAncestors(walk->List, handle, node);

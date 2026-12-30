@@ -44,7 +44,7 @@
  */
 
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/usched/job.h>
 #include <string.h>

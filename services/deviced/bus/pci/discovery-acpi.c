@@ -21,10 +21,10 @@
  * have them.
  */
 
-#include <ddk/acpi.h>
-#include <ddk/pci/mcfg.h>
+#include <ddk/firmware/acpi/tables.h>
+#include <pci-mcfg.h>
 #include <bus/pci/acpi-query.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 #include <bus/pci/discovery-private.h>
@@ -50,7 +50,7 @@ PciDiscoverAcpiHosts(void)
         free(header);
         return;
     } else {
-        status = __PciValidateMcfg(header, header->Length);
+        status = PciValidateMcfg(header, header->Length);
         if (status == OS_ENOENT || status == OS_ENOTSUPPORTED) {
             // OS_ENOENT means the table has no allocations. The table is kept
             // on purpose: searching it below finds no entry, so every root
@@ -84,7 +84,7 @@ PciDiscoverAcpiHosts(void)
         // MCFG only describes where configuration space is. Several roots can
         // share one MCFG entry with separate bus ranges, so _CRS is what decides
         // which buses and CPU windows belong to this host.
-        entry = header != NULL ? __PciFindMcfg(header, root.Segment, root.BusStart, root.BusEnd) : NULL;
+        entry = header != NULL ? PciFindMcfg(header, root.Segment, root.BusStart, root.BusEnd) : NULL;
         if (entry != NULL) {
             PciDiscoverEcamHost(root.Segment, root.BusStart, root.BusEnd,
                 entry->Address + ((uint64_t)root.BusStart << 20), NULL, NULL, &root);

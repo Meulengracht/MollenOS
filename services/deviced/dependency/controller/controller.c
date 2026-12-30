@@ -52,7 +52,7 @@
  */
 
 #include <ddk/devices/controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <devices.h>
 #include <drivers.h>
 #include <firmware/bindings/controllers.h>

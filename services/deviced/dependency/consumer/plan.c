@@ -28,7 +28,7 @@
  * reason is logged when a driver first needs the plan.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/tree/decode-log.h>
 #include <stdlib.h>
 #include <string.h>

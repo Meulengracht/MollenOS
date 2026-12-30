@@ -26,7 +26,7 @@
  * then stops the graphics service, because the job calls the core.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "device.h"
 

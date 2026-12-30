@@ -23,8 +23,8 @@
 #define __TRACE
 
 #include <ds/mstring.h>
-#include <ddk/debug.h>
-#include <ddk/utils.h>
+#include <ddk/system/debug.h>
+#include <os/syslog.h>
 #include <os/context.h>
 #include <os/memory.h>
 #include "pe.h"

@@ -24,9 +24,9 @@
 #include <bus/pci/device.h>
 #include <bus/pci/host-private.h>
 #include <bus/pci/interrupts.h>
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <ddk/devices/controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>

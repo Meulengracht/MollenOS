@@ -28,7 +28,7 @@
 #include "../../base/packet/checksum.h"
 #include "../../base/util/nettime.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

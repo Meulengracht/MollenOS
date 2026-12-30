@@ -17,7 +17,7 @@
 #define __TRACE
 
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "../msd.h"
 
 static void

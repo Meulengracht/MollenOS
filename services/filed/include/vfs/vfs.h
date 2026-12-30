@@ -19,7 +19,7 @@
 #ifndef __VFS_H__
 #define __VFS_H__
 
-#include <ddk/storage.h>
+#include <ddk/storage/storage.h>
 #include <os/types/grants.h>
 #include <ds/guid.h>
 #include <ds/mstring.h>

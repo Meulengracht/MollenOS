@@ -36,7 +36,7 @@
  * holds the device back and releases it in bus/acpi/connections.c.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <devices.h>
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>

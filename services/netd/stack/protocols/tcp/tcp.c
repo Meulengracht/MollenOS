@@ -22,7 +22,7 @@
  */
 
 #include "tcp-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/hash_sip.h>
 #include <stdlib.h>
 #include <string.h>

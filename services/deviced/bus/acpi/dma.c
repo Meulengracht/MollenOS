@@ -33,8 +33,8 @@
  */
 
 #include <bus/acpi/dma.h>
-#include <ddk/firmware.h>
-#include <ddk/utils.h>
+#include <ddk/firmware/firmware.h>
+#include <os/syslog.h>
 #include <os/types/acpi_pci.h>
 #include <string.h>
 

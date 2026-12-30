@@ -21,7 +21,7 @@
  * NetAdapterLinkChanged, and NetAdapterClose.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ioset.h>
 #include <errno.h>
 #include <string.h>

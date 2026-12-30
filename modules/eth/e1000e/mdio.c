@@ -17,7 +17,7 @@
  * Clause 22 transactions through the MDIC register. See mdio.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "e1000e.h"
 

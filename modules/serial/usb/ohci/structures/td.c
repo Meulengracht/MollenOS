@@ -19,7 +19,7 @@
 //#define __TRACE
 #define __need_minmax
 #include <assert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/memory.h>
 #include "../ohci.h"
 

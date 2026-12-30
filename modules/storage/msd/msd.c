@@ -22,7 +22,7 @@
 #define __TRACE
 
 #include "msd.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>
 #include <internal/_utils.h>

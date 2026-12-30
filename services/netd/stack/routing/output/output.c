@@ -21,7 +21,7 @@
  */
 
 #include "output-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 /**

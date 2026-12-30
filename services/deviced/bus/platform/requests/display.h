@@ -33,7 +33,7 @@
  * @param principal Verified process identity, already checked as the device's driver.
  * @param buffer Reserved uint32_t, which must be zero.
  * @param length Exact buffer size.
- * @return See DeviceDisplayStopFirmware in ddk/devices/display.h.
+ * @return See DeviceDisplayStopFirmware in ddk/devices/display_firmware.h.
  */
 __EXTERN oserr_t
 PlatformDisplayStopFirmware(

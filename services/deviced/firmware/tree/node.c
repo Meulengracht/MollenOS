@@ -27,7 +27,7 @@
 
 #include <firmware/tree/decode-log.h>
 #include <firmware/tree/node.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 /**

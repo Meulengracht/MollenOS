@@ -76,7 +76,7 @@
 #include <bus/acpi/device.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <dependency/controller/controller.h>
 #include <dependency/controller/gpio.h>
 #include <dependency/owners.h>

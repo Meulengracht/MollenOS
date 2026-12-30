@@ -19,7 +19,7 @@
 #define __USB_XHCI__
 
 #include <os/osdefs.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/io.h>
 #include <ddk/devices/resources.h>
 #include <os/types/handle.h>

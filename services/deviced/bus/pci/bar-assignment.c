@@ -45,7 +45,7 @@
 #include <bus/pci/device.h>
 #include <bus/pci/firmware-setup.h>
 #include <bus/pci/host-private.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 
 // Room for the reason why a BAR has no address, such as "no room behind bridge

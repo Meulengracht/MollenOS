@@ -20,7 +20,7 @@
 
 #include <errno.h>
 #include <chef/package.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/mstring.h>
 #include <io.h>
 #include <stdlib.h>

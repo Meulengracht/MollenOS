@@ -27,7 +27,7 @@
  */
 
 #include <ddk/devices/connections.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>

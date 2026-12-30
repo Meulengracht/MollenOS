@@ -22,7 +22,7 @@
  *   the handle service first, as its cleanup job calls display-common.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "device.h"
 

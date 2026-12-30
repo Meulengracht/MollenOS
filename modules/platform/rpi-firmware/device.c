@@ -88,7 +88,7 @@
 
 #include <ddk/platform/controller-module.h>
 #include <ddk/devices/controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "firmware.h"
 

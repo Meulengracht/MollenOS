@@ -31,7 +31,7 @@
  */
 
 #include "client-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #define __NANOSECONDS_PER_MILLISECOND 1000000ULL

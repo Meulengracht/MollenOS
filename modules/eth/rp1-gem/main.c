@@ -24,9 +24,9 @@
 #include <ctt_driver_service_server.h>
 #include <ctt_netadapter_service.h>
 #include <sys_device_service_client.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/time.h>
 #include <os/usched/job.h>
 #include <errno.h>

@@ -23,7 +23,7 @@
  * chips yet, so each step names the function it was taken from.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "e1000e.h"
 #include "family-pch-phy.h"

@@ -24,7 +24,7 @@
 #include <fdt/board.h>
 #include <firmware/bindings/board-dma.h>
 #include <firmware/bindings/dma.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 oserr_t
 FdtBoardDmaRanges(

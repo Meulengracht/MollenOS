@@ -25,7 +25,7 @@
 
 #define __TRACE
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "nvme.h"

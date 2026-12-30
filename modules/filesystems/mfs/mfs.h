@@ -30,7 +30,7 @@
 #ifndef _MFS_H_
 #define _MFS_H_
 
-#include <ddk/filesystem.h>
+#include <ddk/fs/filesystem.h>
 #include <os/mollenos.h>
 #include <os/types/handle.h>
 #include <os/types/shm.h>

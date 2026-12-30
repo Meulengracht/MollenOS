@@ -27,7 +27,7 @@
  */
 
 #include "core-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // Adds or removes a static route. The command carries no interface reference,
 // since other threads do not hold one, so it is filled in here.

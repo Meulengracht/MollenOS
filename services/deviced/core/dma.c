@@ -18,8 +18,8 @@
  *
  */
 
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h>
 #include <os/types/dma.h>
 #include <os/types/device.h>
@@ -1077,7 +1077,7 @@ __SameDmaDescription(
     return true;
 }
 
-// Works out the DMA_CONTEXT_* flags (ddk/dma.h) that the driver receives
+// Works out the DMA_CONTEXT_* flags (ddk/dma/dma.h) that the driver receives
 // together with its binding. A driver must know when an IOMMU translates its
 // device addresses. virtio, for example, refuses a device that would treat
 // those addresses as physical addresses.

@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <ddk/video.h>
+#include <ddk/system/video.h>
 
 struct Screen {
     VideoDescriptor_t Info;

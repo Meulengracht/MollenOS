@@ -23,7 +23,7 @@
  * during a pass of the stack and sends the requests after it.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <ioctl.h>
 

@@ -22,7 +22,7 @@
 
 #include <bus/pci/msix.h>
 #include <bus/pci/registers.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

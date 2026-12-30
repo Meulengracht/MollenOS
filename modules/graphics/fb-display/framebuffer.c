@@ -19,7 +19,7 @@
  * - The framebuffer is mapped uncached, so nothing is ever read from it.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "device.h"

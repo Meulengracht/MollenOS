@@ -22,7 +22,7 @@
  *   for the image to be freed.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/grants.h>
 #include <os/memory.h>
 #include <os/shm.h>

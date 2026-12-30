@@ -32,7 +32,7 @@
  * a record as it is.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <dependency/controller/record.h>
 #include <dependency/owners.h>

@@ -22,7 +22,7 @@
 #include <assert.h>
 #include <os/barrier.h>
 #include <os/mollenos.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "ohci.h"
 

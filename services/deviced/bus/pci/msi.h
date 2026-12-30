@@ -21,7 +21,7 @@
 #ifndef __PCI_MSI_H__
 #define __PCI_MSI_H__
 
-#include <ddk/types/interrupt-pci.h>
+#include <ddk/types/interrupt_pci.h>
 #include <os/types/interrupt.h>
 
 // Callbacks for reading and writing PCI configuration space.

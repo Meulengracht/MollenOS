@@ -18,7 +18,7 @@
  * retries. See service.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "genet.h"
 

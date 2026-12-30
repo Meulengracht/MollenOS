@@ -18,7 +18,7 @@
 //#define __TRACE
 
 #include <errno.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <module.h>
 #include "private.h"
 #include "process.h"

@@ -21,7 +21,7 @@
  * frame.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "frame.h"

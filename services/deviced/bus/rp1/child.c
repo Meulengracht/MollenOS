@@ -33,8 +33,8 @@
 #include <bus/rp1/runtime.h>
 #include <bus/pci/device.h>
 #include <bus/pci/host.h>
-#include <ddk/types/interrupt-source.h>
-#include <ddk/utils.h>
+#include <ddk/types/interrupt_source.h>
+#include <os/syslog.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
 #include <stdatomic.h>

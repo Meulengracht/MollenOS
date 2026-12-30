@@ -940,12 +940,12 @@ DmConsumerPreparedGpioLine(
  * @param deviceId Registry ID of the device, for the log.
  * @param principal Verified process identity, already checked as the
  *                  device's driver.
- * @param buffer DeviceGpioLineRequest from ddk/devices/gpio-line.h. The level
+ * @param buffer DeviceGpioLineRequest from ddk/devices/gpio_line.h. The level
  *               of a read is written back into it.
  * @param length Exact wire size.
  * @param rules What the device's bus adds. A bus that shuts down refuses the
  *              request with OS_EBUSY.
- * @return See ddk/devices/gpio-line.h.
+ * @return See ddk/devices/gpio_line.h.
  */
 __EXTERN oserr_t
 DmConsumerGpioLine(

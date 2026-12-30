@@ -27,7 +27,7 @@
 #include <bus/pci/device.h>
 #include <core/publication.h>
 #include <ddk/devices/platform.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <dependency/consumer/consumer.h>
 #include <string.h>
 
@@ -80,6 +80,7 @@ __Rp1PublishChild(
     
     // The registry gets its own copy of this record and of the name, so
     // both stay valid after the firmware mapping is released.
+    device.Base.Kind   = DeviceDescriptionPlatform;
     device.Base.Length = sizeof(PlatformDevice_t);
     device.Base.ParentId = parentId;
     device.Version = PLATFORM_DEVICE_VERSION;

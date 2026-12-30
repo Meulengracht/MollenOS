@@ -23,7 +23,7 @@
 #include <bus/pci/dma.h>
 #include <bus/pci/hosts/legacy.h>
 #include <bus/pci/host-private.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <core/io.h>
 #include <stdlib.h>
 #include <string.h>

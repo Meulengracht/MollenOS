@@ -20,7 +20,7 @@
  *   of running applications.
  */
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <discover.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>

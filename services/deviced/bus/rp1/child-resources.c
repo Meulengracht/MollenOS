@@ -46,7 +46,7 @@
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
 #include <ddk/devices/controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <devices.h>
 
 // The kinds of controller an RP1 child may work as: the clock block is a

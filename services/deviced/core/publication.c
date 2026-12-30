@@ -21,7 +21,7 @@
 //#define __TRACE
 
 #include <core/publication.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <devices.h>
 #include <startup.h>
 #include <stdlib.h>

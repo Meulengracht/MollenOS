@@ -24,7 +24,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "uhci.h"
 #include <threads.h>
 #include <string.h>
@@ -50,7 +50,14 @@ HCIPortReset(
 
 	// Now wait for the connection-status bit
 	TempValue           = 0;
-	WaitForConditionWithFault(TempValue, (UhciRead16((UhciController_t*)Controller, pOffset) & UHCI_PORT_CONNECT_STATUS), 10, 1);
+	TempValue = 1;
+	for (unsigned int attempt = 0; attempt < 10; attempt++) {
+		if (UhciRead16((UhciController_t*)Controller, pOffset) & UHCI_PORT_CONNECT_STATUS) {
+			TempValue = 0;
+			break;
+		}
+		thrd_sleep(&(struct timespec) { .tv_nsec = 1 * NSEC_PER_MSEC }, NULL);
+	}
 	if (TempValue != 0) {
 		WARNING("UHCI: Port %i failed to come online in a timely manner after reset...", Index);
 	}
@@ -62,7 +69,14 @@ HCIPortReset(
 
 	// Wait for enable, with timeout
 	TempValue           = 0;
-	WaitForConditionWithFault(TempValue, (UhciRead16((UhciController_t*)Controller, pOffset) & UHCI_PORT_ENABLED), 25, 10);
+	TempValue = 1;
+	for (unsigned int attempt = 0; attempt < 25; attempt++) {
+		if (UhciRead16((UhciController_t*)Controller, pOffset) & UHCI_PORT_ENABLED) {
+			TempValue = 0;
+			break;
+		}
+		thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+	}
 
 	// Sanitize the result
 	if (TempValue != 0) {
@@ -140,6 +154,13 @@ HCIPortDisable(
     // Write zero to the event bits so disabling the port leaves pending events set.
     value &= ~(UHCI_PORT_ENABLED | UHCI_PORT_CONNECT_EVENT | UHCI_PORT_ENABLED_EVENT);
     UhciWrite16(legacy, offset, value);
-    WaitForConditionWithFault(fault, !(UhciRead16(legacy, offset) & UHCI_PORT_ENABLED), 10, 1);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 10; attempt++) {
+        if (!(UhciRead16(legacy, offset) & UHCI_PORT_ENABLED)) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 1 * NSEC_PER_MSEC }, NULL);
+    }
     return fault ? OS_ETIMEOUT : OS_EOK;
 }

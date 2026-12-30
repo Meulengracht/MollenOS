@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Evaluation of one object of a device for the device's driver
- * (OSIOCTLREQUEST_ACPI_EVALUATE, ddk/devices/acpi-evaluate.h). The ACPI
+ * (OSIOCTLREQUEST_ACPI_EVALUATE, ddk/devices/acpi_evaluate.h). The ACPI
  * device bus (bus/acpi/device.c) checks the request with
  * AcpiEvaluateCheckRequest and hands it to AcpiNamespaceEvaluate, as the PCI
  * code does for the ACPI node of a function (bus/pci/acpi-query.c). That call
@@ -30,7 +30,7 @@
 #define __FIRMWARE_ACPI_EVALUATE_H__
 
 #include <ddk/devices/acpi.h>
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <os/osdefs.h>
 
 /**

@@ -36,7 +36,7 @@
 
 #include "inet-private.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 static streambuffer_rw_options_t g_noBlock = { .flags = STREAMBUFFER_NO_BLOCK };

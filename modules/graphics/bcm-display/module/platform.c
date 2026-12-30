@@ -21,10 +21,10 @@
  */
 
 #include <ddk/devices/clock.h>
-#include <ddk/devices/display.h>
+#include <ddk/devices/display_firmware.h>
 #include <ddk/devices/resources.h>
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>

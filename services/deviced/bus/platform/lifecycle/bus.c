@@ -20,7 +20,7 @@
  * requests/device.c.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <core/io.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,7 +117,7 @@ __PublishRoot(
     _InOut_ struct PlatformBus* bus)
 {
     DmDeviceRegistration_t registration = { .Kind = DmDeviceDescriptionGeneric };
-    Device_t               root = { .Length = sizeof(Device_t) };
+    Device_t               root = { .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t) };
     oserr_t                status;
 
     registration.Description = &root;

@@ -20,7 +20,7 @@
  * disconnects.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "route.h"
 

@@ -21,7 +21,7 @@
 //#define __TRACE
 
 #include <ddk/devices/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <threads.h>
 #include <string.h>
 #include <stdlib.h>
@@ -142,6 +142,7 @@ PS2RegisterDevice(
     memset(&busDevice, 0, sizeof(BusDevice_t));
     busDevice.Base.Id        = UUID_INVALID;
     busDevice.Base.ParentId  = UUID_INVALID;
+    busDevice.Base.Kind      = DeviceDescriptionBus;
     busDevice.Base.Length    = sizeof(BusDevice_t);
 
     busDevice.Base.VendorId  = 0xFFEF;
@@ -163,10 +164,16 @@ PS2RegisterDevice(
     }
 
     // Lastly just register the device under the controller (todo)
-    port->DeviceId = DeviceRegister(&busDevice.Base, DEVICE_REGISTER_FLAG_LOADDRIVER);
-    if (port->DeviceId == UUID_INVALID) {
-        ERROR("PS2RegisterDevice: deviced refused the device of port %i", port->Index);
-        return OS_EUNKNOWN;
+    {
+        oserr_t registerStatus = DeviceRegister(
+            &busDevice.Base,
+            DEVICE_REGISTER_FLAG_LOADDRIVER,
+            &port->DeviceId
+        );
+        if (registerStatus != OS_EOK) {
+            ERROR("PS2RegisterDevice: deviced refused the device of port %i: %u", port->Index, registerStatus);
+            return registerStatus;
+        }
     }
     port->DeviceState = PS2PortDeviceRegistered;
     return OS_EOK;

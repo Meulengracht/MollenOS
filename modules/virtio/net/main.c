@@ -21,8 +21,8 @@
  * 
  */
 
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <io.h>
 #include <ioctl.h>

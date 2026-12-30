@@ -24,7 +24,7 @@
 #ifndef __DEVICED_BUS_PCI_ACPI_QUERY_H__
 #define __DEVICED_BUS_PCI_ACPI_QUERY_H__
 
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <os/osdefs.h>
 #include <os/types/acpi_pci.h>
 

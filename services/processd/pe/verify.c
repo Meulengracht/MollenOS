@@ -17,7 +17,7 @@
 
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "pe.h"
 
 static uint32_t

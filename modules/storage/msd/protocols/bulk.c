@@ -27,7 +27,7 @@
 #define BULK_RESET_ALL  (BULK_RESET | BULK_RESET_IN | BULK_RESET_OUT)
 
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <string.h>
 #include "../msd.h"

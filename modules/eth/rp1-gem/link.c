@@ -17,7 +17,7 @@
  * PHY link reads and the GEM speed and duplex settings. See link.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "rp1-gem.h"

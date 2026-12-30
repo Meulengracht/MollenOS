@@ -33,7 +33,7 @@
 #include <bus/acpi/device.h>
 #include <core/io.h>
 #include <firmware/acpi/evaluate.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
 #include <devices.h>
@@ -347,7 +347,7 @@ __AcpiSetStage(
 
 /**
  * @brief OSIOCTLREQUEST_ACPI_EVALUATE: evaluates one object of the device
- * for its driver (ddk/devices/acpi-evaluate.h).
+ * for its driver (ddk/devices/acpi_evaluate.h).
  *
  * The wait for the AML thread can last up to its deadline, and an address
  * space handler that a later stage adds (GPIO, for example) may send a

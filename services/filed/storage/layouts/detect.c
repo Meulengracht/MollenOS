@@ -16,7 +16,7 @@
  */
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/shm.h>
 #include <os/memory.h>

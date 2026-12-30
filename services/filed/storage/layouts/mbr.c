@@ -22,7 +22,7 @@
  */
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vfs/mbr.h>

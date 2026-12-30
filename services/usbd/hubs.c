@@ -26,7 +26,7 @@
 
 #include <ddk/devices/usb.h>
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/hashtable.h>
 #include "manager.h"
 #include <errno.h>
@@ -95,7 +95,7 @@ UsbCoreHubsRegister(
                if (parentHub->Ports[i] && parentHub->Ports[i]->Device &&
                         parentHub->Ports[i]->Device->DeviceId == hubDeviceId) {
                    // Get the hub's USB device address and its port on the parent hub.
-                   deviceAddress = parentHub->Ports[i]->Device->Base.device_address;
+                   deviceAddress = parentHub->Ports[i]->Device->Base.DeviceAddress;
                    portAddress   = parentHub->Ports[i]->Address;
                    break;
                }
@@ -451,7 +451,7 @@ UsbCoreHubsRegisterAndConfigure(
     // A hub that was enumerated at SuperSpeed or above routes by the route
     // string, which names a port with four bits.
     hubDevice = __FindHubDevice(hub);
-    isSuperSpeed = hubDevice != NULL && hubDevice->Base.speed >= USBSPEED_SUPER;
+    isSuperSpeed = hubDevice != NULL && hubDevice->Base.Speed >= USBSPEED_SUPER;
     if (isSuperSpeed && portCount > USB_HUB_SUPERSPEED_PORTS_MAX) {
         ERROR("USB: SuperSpeed hub %u has %i ports, the most is %i, the hub is not used",
               deviceId, portCount, USB_HUB_SUPERSPEED_PORTS_MAX);

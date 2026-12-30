@@ -34,7 +34,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <inet/internet.h>
 #include <inet/socket.h>
 #include <internal/_socket.h>

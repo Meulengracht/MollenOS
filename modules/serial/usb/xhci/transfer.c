@@ -20,7 +20,7 @@
 
 #include <os/barrier.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/shm.h>
 #include <limits.h>
 #include <stdlib.h>

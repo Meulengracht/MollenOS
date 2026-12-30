@@ -30,7 +30,7 @@
  */
 
 #include <ddk/devices/connections.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/client.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
@@ -39,7 +39,7 @@
 #include <dependency/controller/calls.h>
 #include <dependency/controller/gpio.h>
 #include <dependency/controller/record.h>
-#include <ddk/request-wait.h>
+#include <ddk/service/request_wait.h>
 #include <time-point.h>
 
 #include <ctt_clock_service_client.h>

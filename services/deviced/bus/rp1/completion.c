@@ -20,7 +20,7 @@
 
 #include <os/barrier.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "runtime-private.h"
 #include <bus/rp1/registers.h>

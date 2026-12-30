@@ -125,7 +125,7 @@ UsbCdcNotificationParse(
 __EXTERN oserr_t
 UsbCdcNotifyStart(
     _In_ UsbCdcNotify_t*              notify,
-    _In_ usb_device_context_t*        deviceContext,
+    _In_ UsbDeviceContext_t*        deviceContext,
     _In_ const struct UsbCdcEndpoint* endpoint);
 
 /**
@@ -143,7 +143,7 @@ UsbCdcNotifyStart(
 __EXTERN void
 UsbCdcNotifyStop(
     _In_ UsbCdcNotify_t*         notify,
-    _In_ usb_device_context_t*   deviceContext,
+    _In_ UsbDeviceContext_t*   deviceContext,
     _In_ enum DeviceRemoveReason reason);
 
 /**
@@ -156,7 +156,7 @@ UsbCdcNotifyStop(
 __EXTERN void
 UsbCdcNotifyRecover(
     _In_ UsbCdcNotify_t*              notify,
-    _In_ usb_device_context_t*        deviceContext,
+    _In_ UsbDeviceContext_t*        deviceContext,
     _In_ const struct UsbCdcEndpoint* endpoint);
 
 /**

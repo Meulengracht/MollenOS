@@ -17,7 +17,7 @@
 
 #define __TRACE
 #include <os/memory_space.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/mstring.h>
 #include <internal/_syscalls.h>
 #include <module.h>

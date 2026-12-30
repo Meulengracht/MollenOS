@@ -26,8 +26,8 @@
 #include <ds/hashtable.h>
 #include <os/barrier.h>
 #include <os/handle.h>
-#include <ddk/capabilities.h>
-#include <ddk/utils.h>
+#include <ddk/system/capabilities.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h> // for Syscall_ThreadCreate
 #include <internal/_process.h>
 #include <os/convert/inheritance.h>

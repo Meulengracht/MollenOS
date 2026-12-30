@@ -25,7 +25,7 @@
  * the owners of the whole machine, and the dependency lock protects it.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/mutex.h>
 #include <stdlib.h>
 

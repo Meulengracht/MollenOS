@@ -20,7 +20,7 @@
 #include <assert.h>
 #include <ds/mstring.h>
 #include <os/memory_space.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/memory.h>
 #include <string.h>
 #include <stdlib.h>

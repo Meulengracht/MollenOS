@@ -40,7 +40,7 @@
 //#define __TRACE
 
 #define __need_quantity
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/grants.h>
 #include <string.h>

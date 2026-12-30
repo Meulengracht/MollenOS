@@ -17,7 +17,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/mstring.h>
 #include <os/services/file.h>
 #include <os/services/path.h>

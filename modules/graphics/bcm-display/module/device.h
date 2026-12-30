@@ -32,8 +32,8 @@
 #include <bcm_display/hardware.h>
 #include <bcm_display/limits.h>
 #include <ddk/devices/platform.h>
-#include <ddk/dma.h>
-#include <ddk/graphics/progress-record.h>
+#include <ddk/dma/dma.h>
+#include <ddk/graphics/progress_record_layout.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
 #include <ddk/display/protocol.h>
@@ -261,7 +261,7 @@ enum BcmDisplayFrameWatch {
 };
 
 // State of the single HDMI0 output. SlotUses has fixed addresses because
-// active struct DMAUse tokens must never be copied (ddk/dma.h).
+// active struct DMAUse tokens must never be copied (ddk/dma/dma.h).
 // FramesSinceStart counts the frame interrupts the worker has taken since
 // OutputStartedAt (monotonic time in ns).
 // ActiveMode is the mode the output was started in, with the signal and the

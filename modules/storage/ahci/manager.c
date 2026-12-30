@@ -24,8 +24,8 @@
 //#define __TRACE
 
 #include <assert.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/storage/convert.h>
+#include <os/syslog.h>
 #include <internal/_utils.h>
 #include <os/memory.h>
 #include <os/services/lookup.h>

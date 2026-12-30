@@ -19,8 +19,8 @@
  * (docs/display-hotplug-design.md, 4.1).
  */
 
-#include <ddk/devices/firmware-node.h>
-#include <ddk/utils.h>
+#include <ddk/devices/firmware_node.h>
+#include <os/syslog.h>
 
 #include "device.h"
 

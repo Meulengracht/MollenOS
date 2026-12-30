@@ -25,7 +25,7 @@
 #define __TRACE
 
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include "manager.h"
 

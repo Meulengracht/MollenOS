@@ -20,7 +20,7 @@
  */
 
 #include "core-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 // The most passes that one call of NetCoreShutdown runs. The limit only guards

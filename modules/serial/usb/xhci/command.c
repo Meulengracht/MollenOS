@@ -19,7 +19,7 @@
 
 #include <os/barrier.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/shm.h>
 #include <stdlib.h>
@@ -1953,11 +1953,15 @@ __CommandAbort(
         crcr |= XHCI_OP_CRCR_RING_CYCLE;
     }
     WRITE_VOLATILE_LOW_HIGH(controller->OpRegisters->CommandRingControl, crcr | XHCI_OP_CRCR_COMMAND_ABORT);
-    WaitForConditionWithFault(fault,
-            (READ_VOLATILE(*(volatile reg32_t*)&controller->OpRegisters->CommandRingControl) &
-                XHCI_OP_CRCR_RING_RUNNING) == 0,
-            XHCI_COMMAND_ABORT_CHECKS,
-            XHCI_COMMAND_ABORT_CHECK_MS);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < XHCI_COMMAND_ABORT_CHECKS; attempt++) {
+        if ((READ_VOLATILE(*(volatile reg32_t*)&controller->OpRegisters->CommandRingControl) &
+             XHCI_OP_CRCR_RING_RUNNING) == 0) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = XHCI_COMMAND_ABORT_CHECK_MS * NSEC_PER_MSEC }, NULL);
+    }
     if (fault) {
         ERROR("XHCI-Failure: command %s (slot %u, endpoint %u) got no answer within %u seconds, "
               "and the command ring did not stop for the abort",

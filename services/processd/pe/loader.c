@@ -16,7 +16,7 @@
  */
 
 //#define __TRACE
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <module.h>
 #include "private.h"
 #include "pe.h"

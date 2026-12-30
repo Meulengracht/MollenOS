@@ -21,7 +21,7 @@
  * - Tracks USB controllers and their devices.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include "manager.h"
 #include <usb/usb.h>

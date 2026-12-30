@@ -21,7 +21,7 @@
  *   Controller  DeviceControllerEnable (ddk/devices/controller.h) makes the
  *               function the I2C controller of the node's path. The devices of the
  *               ACPI device bus that wait for that path then get their drivers.
- *   Evaluate    DeviceAcpiEvaluate (ddk/devices/acpi-evaluate.h) runs one object
+ *   Evaluate    DeviceAcpiEvaluate (ddk/devices/acpi_evaluate.h) runs one object
  *               directly below the node.
  * The driver never names a path. It gets the node of its own function or none.
  *
@@ -114,7 +114,7 @@ PciAcpiNodeController(
 
 /**
  * @brief OSIOCTLREQUEST_ACPI_EVALUATE: evaluates one object of the node for the
- * driver, with the limits of ddk/devices/acpi-evaluate.h. Waits for the AML thread.
+ * driver, with the limits of ddk/devices/acpi_evaluate.h. Waits for the AML thread.
  *
  * @param device The function.
  * @param buffer A struct DeviceAcpiEvaluateRequest, answered in place.

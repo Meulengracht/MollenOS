@@ -22,7 +22,7 @@
 
 #include <os/barrier.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "rp1-gem.h"

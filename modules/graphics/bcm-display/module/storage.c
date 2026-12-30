@@ -23,8 +23,8 @@
  * token and revokes it before it asks for the storage to be freed.
  */
 
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <os/grants.h>
 #include <os/shm.h>
 #include <stdlib.h>

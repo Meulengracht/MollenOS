@@ -20,7 +20,7 @@
  * (6.12), unless another file is named.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "e1000e.h"
 
@@ -153,12 +153,11 @@ __DisableLinkPowerSaving(
     }
 
     value = before & ~PCI_EXPRESS_LINK_CONTROL_ASPM;
-    status = DeviceIoctlEx(
+    status = DeviceBusWriteConfig(
         deviceId,
-        DEVICEMANAGER_IOCTL_EXT_WRITE,
         offset,
-        &value,
-        sizeof(uint16_t)
+        sizeof(uint16_t),
+        value
     );
     if (status != OS_EOK) {
         WARNING("e1000e %u: turning ASPM off failed: %u", deviceId, status);

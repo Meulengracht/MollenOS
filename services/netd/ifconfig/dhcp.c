@@ -22,7 +22,7 @@
 
 #include "ifconfig-private.h"
 #include "../stack/base/packet/packet.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -25,7 +25,7 @@
 
 #include <ddk/devices/usb.h>
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "manager.h"
 #include <stdlib.h>
 
@@ -214,7 +214,7 @@ UsbCoreDriverEnded(
 
     // deviced does not start the driver again, so the device cannot be used. The
     // records of the hubs move while devices are removed, the port does not.
-    speed = port->Device->Base.speed;
+    speed = port->Device->Base.Speed;
     __EmptyPort(controller, port);
 
     // A SuperSpeed port stays on. Its packets go to one port only, so an address

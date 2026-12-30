@@ -61,7 +61,7 @@
  */
 
 #include <ddk/devices/clock.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "dvp.h"
 

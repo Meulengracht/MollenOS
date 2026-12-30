@@ -31,7 +31,7 @@
 #include <os/services/net.h>
 #include <os/shm.h>
 #include <internal/_socket.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/list.h>
 #include <inet/local.h>
 #include <ioset.h>

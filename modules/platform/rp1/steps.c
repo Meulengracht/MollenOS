@@ -23,7 +23,7 @@
  * request handler.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "registers.h"
 #include "steps.h"

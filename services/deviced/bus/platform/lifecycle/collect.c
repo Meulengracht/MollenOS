@@ -27,7 +27,7 @@
 
 #include <firmware/tree/tree.h>
 #include <firmware/bindings/platform.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -134,7 +134,7 @@ __CollectDevice(
     }
 
     if (!node->IsSimpleBus) {
-        device.Pending = PLATFORM_DEVICE_PENDING_ACTIVATION | PLATFORM_DEVICE_PENDING_DMA;
+        device.Pending = PLATFORM_DEVICE_PENDING_PREPARE | PLATFORM_DEVICE_PENDING_DMA;
         if (device.InterruptCount != 0) {
             device.Pending |= PLATFORM_DEVICE_PENDING_INTERRUPTS;
         }

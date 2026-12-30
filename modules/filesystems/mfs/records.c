@@ -23,7 +23,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/fs/common.h>
 #include <os/shm.h>
 #include "mfs.h"

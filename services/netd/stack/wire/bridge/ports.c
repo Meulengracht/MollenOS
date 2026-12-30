@@ -31,7 +31,7 @@
  */
 
 #include "bridge-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 void

@@ -22,7 +22,7 @@
  * request. The registry sends the request over Gracht (registry/transport.c).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "session-private.h"
 
 static oserr_t

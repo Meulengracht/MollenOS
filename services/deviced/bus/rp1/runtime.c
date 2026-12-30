@@ -25,7 +25,7 @@
 #include <bus/pci/dma.h>
 #include <bus/pci/host.h>
 #include <internal/_syscalls.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <devices.h>
 #include <stdlib.h>
 

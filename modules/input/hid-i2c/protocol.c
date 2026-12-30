@@ -47,7 +47,7 @@
  * (I2C_HID_RETRY_ROUNDS in i2c-hid.h, the worker in device.c).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/job.h>
 #include <os/usched/usched.h>
 #include <stdio.h>

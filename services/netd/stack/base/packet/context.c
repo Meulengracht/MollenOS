@@ -20,7 +20,7 @@
  */
 
 #include "packet-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>

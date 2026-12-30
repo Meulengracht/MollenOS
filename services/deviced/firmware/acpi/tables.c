@@ -21,7 +21,7 @@
  * namespace afterwards, on the AML thread.
  */
 
-#include <ddk/firmware.h>
+#include <ddk/firmware/firmware.h>
 #include <firmware/acpi/acpica.h>
 #include <firmware/acpi/tables.h>
 #include <os/syslog.h>

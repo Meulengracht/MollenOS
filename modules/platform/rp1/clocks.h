@@ -22,7 +22,7 @@
 #ifndef __RP1_CLOCKS_H__
 #define __RP1_CLOCKS_H__
 
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/io.h>
 #include <os/osdefs.h>
 

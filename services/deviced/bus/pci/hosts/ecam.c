@@ -21,7 +21,7 @@
 //#define __TRACE
 
 #include <bus/pci/dma.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <bus/pci/hosts/ecam.h>
 #include <bus/pci/host-private.h>
 #include <firmware/bindings/pci.h>

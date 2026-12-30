@@ -155,7 +155,7 @@ typedef struct UsbCdcPipe {
 __EXTERN oserr_t
 UsbCdcPipeOpen(
     _In_ UsbCdcPipe_t*                    pipe,
-    _In_ usb_device_context_t*            deviceContext,
+    _In_ UsbDeviceContext_t*            deviceContext,
     _In_ const struct EthernetPoolMemory* memory,
     _In_ uint32_t                         inFlightMax);
 

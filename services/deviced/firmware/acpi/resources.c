@@ -46,6 +46,7 @@
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/resources.h>
 #include <os/syslog.h>
+#include <os/types/interrupt.h>
 #include <stdlib.h>
 #include <string.h>
 

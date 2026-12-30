@@ -28,7 +28,7 @@
 #include <assert.h>
 #include <os/mollenos.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/list.h>
 #include "manager.h"
 #include "dispatch.h"
@@ -77,8 +77,14 @@ AhciPortStop(
     status = READ_VOLATILE(port->Registers->CommandAndStatus);
     WRITE_VOLATILE(port->Registers->CommandAndStatus, status & ~AHCI_PORT_ST);
     
-    WaitForConditionWithFault(hung,
-        (READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_CR) == 0, 6, 100);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 6; attempt++) {
+        if ((READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_CR) == 0) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
+    }
     if (hung) {
         WARNING("AHCI port %i: command engine did not stop", port->Index);
         return OS_ETIMEOUT;
@@ -87,8 +93,14 @@ AhciPortStop(
     status = READ_VOLATILE(port->Registers->CommandAndStatus);
     WRITE_VOLATILE(port->Registers->CommandAndStatus, status & ~AHCI_PORT_FRE);
     
-    WaitForConditionWithFault(hung,
-        (READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_FR) == 0, 6, 100);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 6; attempt++) {
+        if ((READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_FR) == 0) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
+    }
     if (hung) {
         WARNING("AHCI port %i: FIS engine did not stop", port->Index);
         return OS_ETIMEOUT;
@@ -191,9 +203,14 @@ AhciPortFinishSetup(
     WRITE_VOLATILE(port->Registers->SCTL,
         AHCI_PORT_SCTL_DISABLE_PARTIAL_STATE | 
         AHCI_PORT_SCTL_DISABLE_SLUMBER_STATE);
-    WaitForConditionWithFault(hung,
-        AHCI_PORT_STSS_DET(READ_VOLATILE(port->Registers->STSS)) == AHCI_PORT_SSTS_DET_ENABLED,
-        5, 10);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 5; attempt++) {
+        if (AHCI_PORT_STSS_DET(READ_VOLATILE(port->Registers->STSS)) == AHCI_PORT_SSTS_DET_ENABLED) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     status = READ_VOLATILE(port->Registers->STSS);
     if (hung && status != 0) {
         // When PxSCTL.DET is set to 1h, the HBA shall reset PxTFD.STS to 7Fh and 
@@ -310,7 +327,14 @@ AhciPortEnable(
     TRACE("AhciPortEnable CommandAndStatus=0x%x", status);
 
     WRITE_VOLATILE(port->Registers->CommandAndStatus, status | AHCI_PORT_FRE);
-    WaitForConditionWithFault(hung, READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_FR, 6, 100);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 6; attempt++) {
+        if (READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_FR) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
+    }
     if (hung) {
         ERROR("AhciPortEnable fis receive engine failed to start: 0x%x", port->Registers->CommandAndStatus);
         return OS_ETIMEOUT;
@@ -319,7 +343,14 @@ AhciPortEnable(
     // Wait for BSYDRQ to clear
     if (READ_VOLATILE(port->Registers->TaskFileData) & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ)) {
         WRITE_VOLATILE(port->Registers->SERR, (1 << 26)); // Exchanged bit.
-        WaitForConditionWithFault(hung, (READ_VOLATILE(port->Registers->TaskFileData) & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ)) == 0, 30, 100);
+        hung = 1;
+        for (unsigned int attempt = 0; attempt < 30; attempt++) {
+            if ((READ_VOLATILE(port->Registers->TaskFileData) & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ)) == 0) {
+                hung = 0;
+                break;
+            }
+            thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
+        }
         if (hung) {
             ERROR("AhciPortEnable failed to clear BSY and DRQ: 0x%x", port->Registers->TaskFileData);
             return OS_ETIMEOUT;
@@ -331,7 +362,14 @@ AhciPortEnable(
     TRACE("AhciPortEnable CommandAndStatus=0x%x", status);
 
     WRITE_VOLATILE(port->Registers->CommandAndStatus, status | AHCI_PORT_ST);
-    WaitForConditionWithFault(hung, READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_CR, 6, 100);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 6; attempt++) {
+        if (READ_VOLATILE(port->Registers->CommandAndStatus) & AHCI_PORT_CR) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
+    }
     if (hung) {
         ERROR("AhciPortEnable command engine failed to start: 0x%x", port->Registers->CommandAndStatus);
         return OS_ETIMEOUT;
@@ -385,9 +423,15 @@ AhciPortStart(
     WRITE_VOLATILE(port->Registers->ArchIrqStateEnable, status);
 
     // Make sure AHCI_PORT_CR and AHCI_PORT_FR is not set
-    WaitForConditionWithFault(hung, (
-            READ_VOLATILE(port->Registers->CommandAndStatus) &
-            (AHCI_PORT_CR | AHCI_PORT_FR)) == 0, 10, 25);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 10; attempt++) {
+        if ((READ_VOLATILE(port->Registers->CommandAndStatus) &
+             (AHCI_PORT_CR | AHCI_PORT_FR)) == 0) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 25 * NSEC_PER_MSEC }, NULL);
+    }
     if (hung) {
         // In this case we should reset the entire controller @todo
         ERROR("AhciPortStart command engine is hung: 0x%x", port->Registers->CommandAndStatus);

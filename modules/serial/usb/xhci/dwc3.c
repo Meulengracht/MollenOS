@@ -16,7 +16,7 @@
  */
 
 #include <ddk/devices/platform.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "dwc3.h"

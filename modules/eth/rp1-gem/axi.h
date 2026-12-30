@@ -24,7 +24,7 @@
 #ifndef __RP1_GEM_AXI_H__
 #define __RP1_GEM_AXI_H__
 
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/io.h>
 
 // Device tree properties, as in the Linux driver (macb_probe).

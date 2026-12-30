@@ -19,7 +19,7 @@
  */
 
 #include "virtio-net.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <io.h>
 #include <stddef.h>
 #include <string.h>

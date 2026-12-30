@@ -19,7 +19,7 @@
  */
 
 #include <ddk/devices/controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <dependency/controller/calls.h>
 #include <dependency/controller/firmware.h>

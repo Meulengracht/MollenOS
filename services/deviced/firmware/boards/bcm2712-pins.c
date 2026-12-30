@@ -38,7 +38,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include <firmware/boards/bcm2712-pins.h>

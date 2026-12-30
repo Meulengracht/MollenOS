@@ -18,7 +18,7 @@
 #define __TRACE
 
 #include <os/barrier.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 #include <threads.h>
 

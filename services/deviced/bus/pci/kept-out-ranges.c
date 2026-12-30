@@ -28,10 +28,10 @@
 #include <bus/pci/acpi-query.h>
 #include <bus/pci/host-private.h>
 #include <bus/pci/kept-out-ranges.h>
-#include <ddk/acpi.h>
-#include <ddk/firmware.h>
-#include <ddk/pci/mcfg.h>
-#include <ddk/utils.h>
+#include <ddk/firmware/acpi/tables.h>
+#include <ddk/firmware/firmware.h>
+#include <pci-mcfg.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -250,7 +250,7 @@ __ReadEcam(
     size_t                      count;
     oserr_t                     status;
 
-    status = __PciValidateMcfg(table, table->Length);
+    status = PciValidateMcfg(table, table->Length);
     if (status == OS_ENOENT) {
         // The table lists no window.
         return OS_EOK;

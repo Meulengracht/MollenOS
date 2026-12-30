@@ -25,7 +25,7 @@
 //#define __TRACE
 
 #include <os/handle.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/shm.h>
 #include <internal/_shm_transfer.h>
 #include <internal/_socket.h>

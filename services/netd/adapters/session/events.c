@@ -21,7 +21,7 @@
  * generated callback data into a NetAdapterEvent_t first.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "session-private.h"
 
 static bool

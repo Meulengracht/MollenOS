@@ -22,7 +22,7 @@
  * unknown or does not serve gives OS_ENOENT.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 
 #include <ctt_serial_service_server.h>

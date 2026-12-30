@@ -17,7 +17,7 @@
  * The bulk pipes of an adapter. See pipes.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "events.h"
@@ -73,7 +73,7 @@ __ForgetResults(
 oserr_t
 UsbCdcPipeOpen(
     _In_ UsbCdcPipe_t*                    pipe,
-    _In_ usb_device_context_t*            deviceContext,
+    _In_ UsbDeviceContext_t*            deviceContext,
     _In_ const struct EthernetPoolMemory* memory,
     _In_ uint32_t                         inFlightMax)
 {

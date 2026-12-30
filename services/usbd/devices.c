@@ -27,7 +27,7 @@
 #include <ddk/devices/usb.h>
 #include <usb/usb.h>
 #include <ddk/devices/device.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "manager.h"
 #include <stdlib.h>
 #include <threads.h>
@@ -93,10 +93,10 @@ GetMaxPacketSizeControl(
  * and a real xHCI controller refuses the Address Device command when the size
  * does not fit the speed.
  *
- * @param device The device to update. device->Base.speed must be set.
+ * @param device The device to update. device->Base.Speed must be set.
  * @param descriptorValue The bMaxPacketSize0 field of the device descriptor.
  * @return OS_EOK on success, or OS_EINVALPARAMS if the value is not valid for
- *         the speed. device->Base.device_mps is unchanged on failure. The
+ *         the speed. device->Base.DeviceMps is unchanged on failure. The
  *         caller logs the failure with the step that read the value.
  */
 static oserr_t
@@ -107,7 +107,7 @@ __SetControlPacketSize(
     uint16_t packetSize;
     bool     valid;
 
-    if (device->Base.speed == USBSPEED_SUPER || device->Base.speed == USBSPEED_SUPER_PLUS) {
+    if (device->Base.Speed == USBSPEED_SUPER || device->Base.Speed == USBSPEED_SUPER_PLUS) {
         // 2^9 = 512 is the only size allowed at these speeds.
         valid      = descriptorValue == 9;
         packetSize = 512;
@@ -121,7 +121,7 @@ __SetControlPacketSize(
         return OS_EINVALPARAMS;
     }
 
-    device->Base.device_mps = packetSize;
+    device->Base.DeviceMps = packetSize;
     return OS_EOK;
 }
 
@@ -253,9 +253,10 @@ __LoadDeviceDriver(
         device->VendorId, device->ProductId, device->Class, device->Subclass);
 
     memset(&coreDevice, 0, sizeof(UsbDevice_t));
-    memcpy(&coreDevice.DeviceContext, &device->Base, sizeof(usb_device_context_t));
+    memcpy(&coreDevice.DeviceContext, &device->Base, sizeof(UsbDeviceContext_t));
 
     coreDevice.Base.Id       = UUID_INVALID;
+    coreDevice.Base.Kind     = DeviceDescriptionUsb;
     coreDevice.Base.Length   = sizeof(UsbDevice_t);
     coreDevice.Base.ParentId = controller->Device->Id;
     coreDevice.Base.VendorId = device->VendorId;
@@ -268,13 +269,19 @@ __LoadDeviceDriver(
     coreDevice.Base.Identification.Product      = device->Product == NULL ? NULL : mstr_u8(device->Product);
     coreDevice.Base.Identification.Serial       = device->Serial == NULL ? NULL : mstr_u8(device->Serial);
 
-    device->DeviceId = DeviceRegister(&coreDevice.Base, DEVICE_REGISTER_FLAG_LOADDRIVER);
+    {
+        oserr_t registerStatus = DeviceRegister(
+            &coreDevice.Base,
+            DEVICE_REGISTER_FLAG_LOADDRIVER,
+            &device->DeviceId
+        );
 
-    // Free the UTF-8 strings created for device registration.
-    free(coreDevice.Base.Identification.Manufacturer);
-    free(coreDevice.Base.Identification.Product);
-    free(coreDevice.Base.Identification.Serial);
-    return device->DeviceId == UUID_INVALID ? OS_EUNKNOWN : OS_EOK;
+        // Free the UTF-8 strings created for device registration.
+        free(coreDevice.Base.Identification.Manufacturer);
+        free(coreDevice.Base.Identification.Product);
+        free(coreDevice.Base.Identification.Serial);
+        return registerStatus;
+    }
 }
 
 /**
@@ -295,7 +302,7 @@ __GetDeviceDescriptor(
     }
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
         ERROR("[usb] [%u:%u] enumeration stopped at device descriptor: %s",
-              device->Base.hub_address, device->Base.port_address,
+              device->Base.HubAddress, device->Base.PortAddress,
               __TransferCodeName(transferStatus));
         return OS_EUNKNOWN;
     }
@@ -315,8 +322,8 @@ __GetDeviceDescriptor(
     oserr = __SetControlPacketSize(device, deviceDescriptor.MaxPacketSize);
     if (oserr != OS_EOK) {
         ERROR("[usb] [%u:%u] enumeration stopped at device descriptor: bMaxPacketSize0 %u is not valid at %s",
-              device->Base.hub_address, device->Base.port_address,
-              deviceDescriptor.MaxPacketSize, __SpeedName(device->Base.speed));
+              device->Base.HubAddress, device->Base.PortAddress,
+              deviceDescriptor.MaxPacketSize, __SpeedName(device->Base.Speed));
         return oserr;
     }
     device->ManufactorerIndex  = deviceDescriptor.StringIndexManufactor;
@@ -347,16 +354,16 @@ __GetDeviceString(
     }
 
     TRACE("USB string request: address=%u index=%u language=%04x attempt=1",
-        device->Base.device_address, stringIndex, USB_LANGUAGE_ENGLISH);
+        device->Base.DeviceAddress, stringIndex, USB_LANGUAGE_ENGLISH);
 
     transferStatus = UsbGetStringDescriptor(&device->Base, USB_LANGUAGE_ENGLISH, stringIndex, stringOut);
     if (__ShouldRetry(transferStatus)) {
         TRACE("USB string request: address=%u index=%u language=%04x attempt=2 previous=%u",
-            device->Base.device_address, stringIndex, USB_LANGUAGE_ENGLISH, transferStatus);
+            device->Base.DeviceAddress, stringIndex, USB_LANGUAGE_ENGLISH, transferStatus);
         transferStatus = UsbGetStringDescriptor(&device->Base, USB_LANGUAGE_ENGLISH, stringIndex, stringOut);
     }
     TRACE("USB string result: address=%u index=%u status=%u",
-        device->Base.device_address, stringIndex, transferStatus);
+        device->Base.DeviceAddress, stringIndex, transferStatus);
     return transferStatus;
 }
 
@@ -382,7 +389,7 @@ __GetDeviceIdentification(
         transferStatus = __GetDeviceString(device, strings[i].Index, strings[i].String);
         if (transferStatus != USBTRANSFERCODE_SUCCESS) {
             ERROR("[usb] [%u:%u] enumeration stopped at string descriptor %u: %s",
-                  device->Base.hub_address, device->Base.port_address,
+                  device->Base.HubAddress, device->Base.PortAddress,
                   strings[i].Index, __TransferCodeName(transferStatus));
             return OS_EUNKNOWN;
         }
@@ -418,7 +425,7 @@ __ChooseConfiguration(
         transferStatus = UsbGetConfigDescriptor(&device->Base, i, &configuration);
         if (transferStatus != USBTRANSFERCODE_SUCCESS) {
             WARNING("[usb] [%u:%u] configuration %u of %u could not be read and is left out: %s",
-                    device->Base.hub_address, device->Base.port_address,
+                    device->Base.HubAddress, device->Base.PortAddress,
                     i, device->ConfigurationCount, __TransferCodeName(transferStatus));
             continue;
         }
@@ -438,7 +445,7 @@ __ChooseConfiguration(
 
     chosen = UsbCoreChooseConfiguration(device->Class, summaries, summaryCount);
     DEBUG("[usb] [%u:%u] device %04x:%04x has %u configurations, number %u is selected",
-          device->Base.hub_address, device->Base.port_address,
+          device->Base.HubAddress, device->Base.PortAddress,
           device->VendorId, device->ProductId, device->ConfigurationCount, chosen);
     return chosen;
 }
@@ -458,16 +465,16 @@ __GetConfiguration(
     // A device with one configuration needs no choice. The length is cleared
     // after the choice, because reading position 0 stored the length of that
     // configuration and another one may have been picked.
-    device->Base.configuration_index = 0;
+    device->Base.ConfigurationIndex = 0;
     if (device->ConfigurationCount > 1) {
-        device->Base.configuration_index = __ChooseConfiguration(device);
+        device->Base.ConfigurationIndex = __ChooseConfiguration(device);
     }
-    device->Base.configuration_length = 0;
+    device->Base.ConfigurationLength = 0;
 
     transferStatus = UsbGetActiveConfigDescriptor(&device->Base, &configuration);
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
         ERROR("[usb] [%u:%u] enumeration stopped at configuration descriptor: %s",
-              device->Base.hub_address, device->Base.port_address,
+              device->Base.HubAddress, device->Base.PortAddress,
               __TransferCodeName(transferStatus));
         return OS_EUNKNOWN;
     }
@@ -500,7 +507,7 @@ __SetDefaultConfiguration(
     }
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
         ERROR("[usb] [%u:%u] enumeration stopped at SET_CONFIGURATION %u: %s",
-              device->Base.hub_address, device->Base.port_address,
+              device->Base.HubAddress, device->Base.PortAddress,
               device->DefaultConfiguration, __TransferCodeName(transferStatus));
         return OS_EUNKNOWN;
     }
@@ -534,7 +541,7 @@ __QueryInitialDeviceDescriptor(
     );
     if (status != USBTRANSFERCODE_SUCCESS) {
         ERROR("[usb] [%u:%u] enumeration stopped at 8-byte device descriptor: %s",
-              device->Base.hub_address, device->Base.port_address,
+              device->Base.HubAddress, device->Base.PortAddress,
               __TransferCodeName(status));
         return OS_EUNKNOWN;
     }
@@ -547,8 +554,8 @@ __QueryInitialDeviceDescriptor(
     oserr = __SetControlPacketSize(device, deviceDescriptor.MaxPacketSize);
     if (oserr != OS_EOK) {
         ERROR("[usb] [%u:%u] enumeration stopped at 8-byte device descriptor: bMaxPacketSize0 %u is not valid at %s",
-              device->Base.hub_address, device->Base.port_address,
-              deviceDescriptor.MaxPacketSize, __SpeedName(device->Base.speed));
+              device->Base.HubAddress, device->Base.PortAddress,
+              deviceDescriptor.MaxPacketSize, __SpeedName(device->Base.Speed));
         return oserr;
     }
     return OS_EOK;
@@ -571,10 +578,10 @@ __ResetPort(
 {
     oserr_t oserr;
 
-    oserr = UsbHubResetPort(usbHub->DriverId, usbHub->DeviceId, device->Base.port_address, portDescriptorOut);
+    oserr = UsbHubResetPort(usbHub->DriverId, usbHub->DeviceId, device->Base.PortAddress, portDescriptorOut);
     if (oserr != OS_EOK) {
         ERROR("[usb] [%u:%u] enumeration stopped at %s: %s (error %u)",
-              device->Base.hub_address, device->Base.port_address, step,
+              device->Base.HubAddress, device->Base.PortAddress, step,
               oserr == OS_ETIMEOUT ? "the reset did not finish in time" : "reset failed",
               oserr);
         return oserr;
@@ -583,7 +590,7 @@ __ResetPort(
     // The device must still be connected and enabled after reset.
     if (portDescriptorOut->Connected != 1 || portDescriptorOut->Enabled != 1) {
         ERROR("[usb] [%u:%u] enumeration stopped at %s: port connected %u enabled %u after the reset",
-              device->Base.hub_address, device->Base.port_address, step,
+              device->Base.HubAddress, device->Base.PortAddress, step,
               portDescriptorOut->Connected, portDescriptorOut->Enabled);
         return OS_ENOENT;
     }
@@ -721,16 +728,16 @@ UsbCoreDevicesCreate(
     usbPort->Device = device;
 
     // Use address zero until SET_ADDRESS succeeds.
-    device->Base.controller_device_id = usbController->Device->Id;
-    device->Base.controller_driver_id = usbController->DriverId;
-    device->Base.hub_device_id        = usbHub->DeviceId;
-    device->Base.hub_driver_id        = usbHub->DriverId;
-    device->Base.hub_address          = usbHub->DeviceAddress;
-    device->Base.port_address         = usbPort->Address;
-    device->Base.device_address       = 0;
-    device->Base.speed                = usbPort->Speed;
-    device->Base.device_mps           = GetMaxPacketSizeControl(usbPort->Speed);
-    device->Base.configuration_length = 0;
+    device->Base.ControllerDeviceId = usbController->Device->Id;
+    device->Base.ControllerDriverId = usbController->DriverId;
+    device->Base.HubDeviceId        = usbHub->DeviceId;
+    device->Base.HubDriverId        = usbHub->DriverId;
+    device->Base.HubAddress          = usbHub->DeviceAddress;
+    device->Base.PortAddress         = usbPort->Address;
+    device->Base.DeviceAddress       = 0;
+    device->Base.Speed                = usbPort->Speed;
+    device->Base.DeviceMps           = GetMaxPacketSizeControl(usbPort->Speed);
+    device->Base.ConfigurationLength = 0;
     device->DeviceId                  = UUID_INVALID;
 
     // Record the port before reset can yield or fail. Clear Pending after the
@@ -757,13 +764,13 @@ UsbCoreDevicesCreate(
     usbPort->Enabled   = 1;
     usbPort->Speed     = portDescriptor.Speed;
 
-    device->Base.speed = usbPort->Speed;
-    device->Base.device_mps = GetMaxPacketSizeControl(usbPort->Speed);
+    device->Base.Speed = usbPort->Speed;
+    device->Base.DeviceMps = GetMaxPacketSizeControl(usbPort->Speed);
 
     // Wait 100 ms after reset. Devices have stalled when accessed sooner.
     thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
 
-    if (device->Base.speed != USBSPEED_SUPER && device->Base.speed != USBSPEED_SUPER_PLUS) {
+    if (device->Base.Speed != USBSPEED_SUPER && device->Base.Speed != USBSPEED_SUPER_PLUS) {
         // The first request after an initial reset must be the Device Descriptor
         // request with a length less than or equal to max packet size.
         oserr = __QueryInitialDeviceDescriptor(device);
@@ -806,7 +813,7 @@ UsbCoreDevicesCreate(
     }
 
     // Allow 10 ms for the device to recover after SET_ADDRESS.
-    device->Base.device_address = reservedAddress;
+    device->Base.DeviceAddress = reservedAddress;
     thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
     usbController->EnumerationRecovery.Pending = false;
 
@@ -841,9 +848,9 @@ UsbCoreDevicesCreate(
     // The class driver is chosen by deviced, so usbd only knows the device id
     // it registered. The class is the interface class when the device class is 0.
     DEBUG("[usb] [%u:%u] %s device %04x:%04x class %02x at address %u, registered as device %u",
-          usbHub->DeviceAddress, usbPort->Address, __SpeedName(device->Base.speed),
+          usbHub->DeviceAddress, usbPort->Address, __SpeedName(device->Base.Speed),
           device->VendorId, device->ProductId, device->Class,
-          device->Base.device_address, device->DeviceId);
+          device->Base.DeviceAddress, device->DeviceId);
     return OS_EOK;
 
     // All errors are handled here. The failed step has already logged its line.
@@ -860,7 +867,7 @@ device_error:
 
     // An address that SET_ADDRESS may have given to the device is freed after
     // the detach. UsbCoreDevicesDestroy frees the one the device has.
-    if (device->Base.device_address != 0) {
+    if (device->Base.DeviceAddress != 0) {
         reservedAddress = 0;
     }
     UsbCoreDevicesDestroy(usbController, usbPort);
@@ -904,10 +911,10 @@ __UnregisterDevice(
 
     oserr = DeviceUnregister(device->DeviceId, flags);
     DEBUG("[usb] [%u:%u] device %u at address %u removed, detach status %u, deviced status %u",
-          device->Base.hub_address, device->Base.port_address, device->DeviceId,
-          device->Base.device_address, detachStatus, oserr);
+          device->Base.HubAddress, device->Base.PortAddress, device->DeviceId,
+          device->Base.DeviceAddress, detachStatus, oserr);
     if (oserr == OS_EOK && detachStatus == OS_EOK) {
-        UsbCoreControllerReleaseAddress(controller, device->Base.device_address);
+        UsbCoreControllerReleaseAddress(controller, device->Base.DeviceAddress);
         return;
     }
 
@@ -915,16 +922,16 @@ __UnregisterDevice(
     // xHCI driver logs a detach that it gave up. So this is no warning.
     if (oserr == OS_EOK) {
         DEBUG("[usb] [%u:%u] the detach of device %u proved nothing, address %u stays reserved",
-              device->Base.hub_address, device->Base.port_address, device->DeviceId,
-              device->Base.device_address);
+              device->Base.HubAddress, device->Base.PortAddress, device->DeviceId,
+              device->Base.DeviceAddress);
         return;
     }
 
     // Some drivers cannot let go of a device yet and say so for every one.
     if (oserr != OS_ENOTSUPPORTED) {
         WARNING("[usb] [%u:%u] device %u was not let go by its driver (%u), address %u stays reserved",
-                device->Base.hub_address, device->Base.port_address, device->DeviceId, oserr,
-                device->Base.device_address);
+                device->Base.HubAddress, device->Base.PortAddress, device->DeviceId, oserr,
+                device->Base.DeviceAddress);
     }
 }
 
@@ -962,9 +969,9 @@ UsbCoreDevicesDestroy(
 
     if (device->DeviceId != UUID_INVALID) {
         __UnregisterDevice(controller, device, detachStatus);
-    } else if (device->Base.device_address != 0) {
+    } else if (device->Base.DeviceAddress != 0) {
         // No driver ever knew this device, so nobody else uses its address.
-        UsbCoreControllerReleaseAddress(controller, device->Base.device_address);
+        UsbCoreControllerReleaseAddress(controller, device->Base.DeviceAddress);
     }
 
     mstr_delete(device->Manufacturer);
@@ -995,7 +1002,7 @@ UsbCoreDevicesIsReplaced(
     transferStatus = UsbGetDeviceDescriptor(&port->Device->Base, &descriptor);
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
         TRACE("[usb] [%u:%u] the device does not answer any more: %s",
-              port->Device->Base.hub_address, port->Device->Base.port_address,
+              port->Device->Base.HubAddress, port->Device->Base.PortAddress,
               __TransferCodeName(transferStatus));
         return true;
     }

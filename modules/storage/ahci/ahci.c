@@ -27,7 +27,7 @@
 
 #include <ddk/interrupts/pci.h>
 #include <ddk/devices/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <threads.h>
 #include <stdlib.h>
@@ -275,9 +275,14 @@ AhciReset(
     // The bit shall be cleared to 0 by the HBA when the reset is complete.
     // If the HBA has not cleared GHC.HR to 0 within 1 second of
     // software setting GHC.HR to 1, the HBA is in a hung or locked state.
-    WaitForConditionWithFault(hung,
-                              ((READ_VOLATILE(controller->Registers->GlobalHostControl) & AHCI_HOSTCONTROL_HR) == 0),
-                              10, 200);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 10; attempt++) {
+        if ((READ_VOLATILE(controller->Registers->GlobalHostControl) & AHCI_HOSTCONTROL_HR) == 0) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 200 * NSEC_PER_MSEC }, NULL);
+    }
     if (hung) {
         return OS_EUNKNOWN;
     }
@@ -329,9 +334,14 @@ AhciTakeOwnership(
     }
 
     // Step 2. Spin on the BIOS Ownership (BOHC.BOS) bit, waiting for it to be cleared to 0.
-    WaitForConditionWithFault(hung,
-                              ((READ_VOLATILE(Controller->Registers->OSControlAndStatus) & AHCI_CONTROLSTATUS_BOS) == 0),
-                              10, 25);
+    hung = 1;
+    for (unsigned int attempt = 0; attempt < 10; attempt++) {
+        if ((READ_VOLATILE(Controller->Registers->OSControlAndStatus) & AHCI_CONTROLSTATUS_BOS) == 0) {
+            hung = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 25 * NSEC_PER_MSEC }, NULL);
+    }
 
     // Sanitize if we got the ownership
     if (hung) {

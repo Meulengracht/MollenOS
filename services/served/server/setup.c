@@ -18,7 +18,7 @@
 
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <served/install.h>
 #include <served/state.h>
 #include <served/server.h>

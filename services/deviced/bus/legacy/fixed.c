@@ -29,10 +29,10 @@
 
 //#define __TRACE
 
-#include <ddk/acpi.h>
+#include <ddk/firmware/acpi.h>
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -76,6 +76,7 @@ __InstallFixedBusDevice(
     TRACE("__InstallFixedBusDevice(description=%s)", description);
 
     device->Base.ParentId = UUID_INVALID;
+    device->Base.Kind     = DeviceDescriptionBus;
     device->Base.Length   = sizeof(BusDevice_t);
     device->Base.VendorId = PCI_FIXED_VENDORID;
     device->Base.Class    = __FIXED_DEVICE_CLASS;

@@ -41,7 +41,7 @@
  */
 
 #include "tcp-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 /**
  * The entry.

@@ -21,7 +21,7 @@
  */
 
 #include <dma-types.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/bindings/dma.h>
 
 #include <bus/platform/records.h>

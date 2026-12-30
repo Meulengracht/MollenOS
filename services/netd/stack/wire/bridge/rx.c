@@ -30,7 +30,7 @@
  * buffer per item.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "bridge-private.h"

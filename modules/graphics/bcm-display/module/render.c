@@ -39,8 +39,8 @@
  */
 
 #include <ctt_graphics_service_client.h>
-#include <ddk/request-wait.h>
-#include <ddk/utils.h>
+#include <ddk/service/request_wait.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>

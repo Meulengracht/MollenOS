@@ -214,7 +214,7 @@ service graphics : message {
     // record for a session just before the session's first import_buffer,
     // and keeps it until the session has closed. The record is one page that
     // only the service writes. Its layout is GraphicsProgressRecord_t in
-    // ddk/graphics/progress-record.h. It holds the request ID of the newest
+    // ddk/graphics/progress_record_layout.h. It holds the request ID of the newest
     // accepted job (AcceptedThrough, stored before the submit is answered),
     // the request ID up to which every job has ended (EndedThrough, the
     // answer of wait_jobs: EOK exactly for a request ID at or below it), a

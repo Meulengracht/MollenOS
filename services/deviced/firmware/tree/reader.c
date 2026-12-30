@@ -18,7 +18,7 @@
  * records of a parsed tree and need nothing of the tree's inner layout.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include <firmware/tree/reader.h>

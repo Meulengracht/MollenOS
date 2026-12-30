@@ -59,7 +59,7 @@
  * layer into OS_EDEVFAULT. Every other code is passed on as it is.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/bindings/regulators.h>
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>

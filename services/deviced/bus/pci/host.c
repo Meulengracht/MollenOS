@@ -26,7 +26,7 @@
 #include <bus/pci/publish.h>
 #include <firmware/tree/tree.h>
 #include <core/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <threads.h>
 

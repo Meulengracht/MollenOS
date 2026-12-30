@@ -17,12 +17,14 @@
 
 #define __TRACE
 
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/hashtable.h>
+#include <gracht/server.h>
 #include <os/services/process.h>
 #include <os/usched/cond.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <vfs/interface.h>
 
 enum __ModuleState {

@@ -22,7 +22,7 @@
 
 #include "timer.h"
 #include "slot.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

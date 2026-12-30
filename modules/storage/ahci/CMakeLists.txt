@@ -12,7 +12,6 @@ include_directories (
     ${CMAKE_CURRENT_BINARY_DIR}
     ../../../librt/libgracht/include
     ../../../librt/libusb/include
-    ../../../librt/libddk/include
     ../../../librt/libds/include
     ../../../librt/libc/include
     ../sata

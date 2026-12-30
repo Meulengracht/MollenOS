@@ -18,7 +18,7 @@
 //#define __TRACE
 
 #include <assert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/mollenos.h>
 #include "ohci.h"
 #include <stddef.h>

@@ -34,8 +34,8 @@
  * D10). It may touch hardware that the drivers used, so it comes last.
  */
 
-#include <ddk/service-caller.h>
-#include <ddk/utils.h>
+#include <ddk/service/caller.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/types/capabilities.h>
@@ -43,7 +43,7 @@
 
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
-#include <ddk/request-wait.h>
+#include <ddk/service/request_wait.h>
 #include <time-point.h>
 #ifdef __OSCONFIG_ACPI_SUPPORT
 #include <firmware/acpi/namespace.h>

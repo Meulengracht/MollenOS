@@ -18,7 +18,7 @@
 
 #define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/types/file.h>
 #include <vfs/interface.h>
 #include <vfs/storage.h>

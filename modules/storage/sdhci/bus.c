@@ -30,7 +30,7 @@
  */
 
 #define __TRACE
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "access.h"
 #include "bus.h"

@@ -33,7 +33,7 @@
 #include <bus/pci/config.h>
 #include <bus/pci/device.h>
 #include <bus/pci/host-private.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // Expands to four string arguments for a "%s%s%s%s" format, one per ACS bit
 // that matters for isolation. Each argument is the bit name with a leading

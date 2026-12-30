@@ -68,8 +68,8 @@
 #define __TRACE
 #include <ctt_display_service.h>
 #include <ctt_driver_service_server.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <event.h>
 #include <internal/_utils.h>

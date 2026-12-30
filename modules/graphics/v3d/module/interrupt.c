@@ -24,7 +24,7 @@
  * library later (V3dDeviceStep in service.c).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "device.h"
 

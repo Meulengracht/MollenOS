@@ -21,7 +21,7 @@
 
 #define __need_minmax
 #include <os/osdefs.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "session-private.h"
 
 void

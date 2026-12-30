@@ -52,7 +52,7 @@ add_service_target(filed ""
         ${SERVICE_SOURCES}
         ${ADDITONAL_SOURCES}
 )
-target_link_libraries(filed PRIVATE filed-vfs ddk-storage)
+target_link_libraries(filed PRIVATE filed-vfs ddk-storage ddk-fs-headers)
 target_include_directories(filed PRIVATE
         ${CMAKE_BINARY_DIR}/protocols
         ${CMAKE_CURRENT_BINARY_DIR}

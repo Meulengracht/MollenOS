@@ -26,7 +26,7 @@
 #include <bus/pci/bars.h>
 #include <bus/pci/host-private.h>
 #include <ddk/devices/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <core/io.h>
 
 static void

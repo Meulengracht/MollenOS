@@ -29,7 +29,7 @@
  * clock at the same time cause one probe and one switch-on.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <dependency/controller/calls.h>
 #include <dependency/controller/record.h>

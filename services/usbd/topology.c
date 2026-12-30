@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <os/syslog.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>
 #include <sys_device_service_client.h>

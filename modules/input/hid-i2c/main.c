@@ -19,7 +19,7 @@
  */
 
 #include <ddk/devices/device.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ioset.h>
 
 #include <ctt_driver_service_server.h>

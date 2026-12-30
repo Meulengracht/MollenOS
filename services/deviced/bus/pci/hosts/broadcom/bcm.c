@@ -26,7 +26,7 @@
 #include <bus/pci/hosts/broadcom/bcm.h>
 #include <bus/pci/hosts/broadcom/registers.h>
 #include <firmware/bindings/dma.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 #include <time.h>
 #include <core/io.h>

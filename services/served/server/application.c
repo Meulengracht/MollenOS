@@ -20,7 +20,7 @@
 
 #include <errno.h>
 #include <chef/package.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/services/mount.h>
 #include <os/services/process.h>
 #include <os/services/file.h>

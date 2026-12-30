@@ -17,7 +17,7 @@
 
 #define __TRACE
 #define __need_minmax
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "hub.h"
 #include <internal/_utils.h>
 #include <stdlib.h>
@@ -46,7 +46,7 @@ oserr_t
 HubSubscribe(
     _In_ HubDevice_t* hubDevice)
 {
-    uuid_t                   driverId = hubDevice->Base->DeviceContext.controller_driver_id;
+    uuid_t                   driverId = hubDevice->Base->DeviceContext.ControllerDriverId;
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(driverId);
     int                      foundIndex = -1;
 
@@ -211,7 +211,7 @@ static oserr_t __GetHubDescriptor(
     UsbHubDescriptor_t  descriptor;
     TRACE("__GetHubDescriptor(hubDevice=0x%" PRIxIN ")", hubDevice);
 
-    if (hubDevice->Base->DeviceContext.speed >= USBSPEED_SUPER) {
+    if (hubDevice->Base->DeviceContext.Speed >= USBSPEED_SUPER) {
         return __GetSuperSpeedHubDescriptor(hubDevice);
     }
 
@@ -265,7 +265,7 @@ HubDeviceCreate(
     hubDevice->TransferId = UUID_INVALID;
     hubDevice->Events.Job = UUID_INVALID;
     hubDevice->Base = usbDevice;
-    hubDevice->Kind = usbDevice->DeviceContext.speed >= USBSPEED_SUPER ?
+    hubDevice->Kind = usbDevice->DeviceContext.Speed >= USBSPEED_SUPER ?
             HUB_KIND_SUPERSPEED : HUB_KIND_USB2;
     return hubDevice;
 }

@@ -17,7 +17,7 @@
 
 //#define __TRACE
 #define __need_minmax
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/fs/common.h>
 #include <os/types/file.h>
 #include <os/shm.h>

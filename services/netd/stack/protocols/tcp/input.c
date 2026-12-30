@@ -38,7 +38,7 @@
 #include "tcp-private.h"
 #include "../../base/packet/checksum.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // The result of a step: the segment was processed (__TAKEN), it goes on to

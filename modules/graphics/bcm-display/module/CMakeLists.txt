@@ -31,6 +31,6 @@ add_module_target(bcm-display "" ${GENERATED_SOURCES}
     storage.c
 )
 add_dependencies(bcm-display contract_servers contract_clients service_clients)
-target_link_libraries(bcm-display PRIVATE bcm-display-hardware ddk-display ddk-session-handle)
+target_link_libraries(bcm-display PRIVATE bcm-display-hardware ddk-display ddk-graphics-headers ddk-session-handle)
 
 deploy_file_to_initrd(bcm-display "modules" bcm-display.yaml)

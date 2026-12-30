@@ -19,7 +19,7 @@
  * Device setup and teardown, and reads of the device configuration.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stddef.h>
 
 #include "virtio-net.h"

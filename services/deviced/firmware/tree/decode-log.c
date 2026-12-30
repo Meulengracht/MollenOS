@@ -18,7 +18,7 @@
  * own count of open quiet sections.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <firmware/tree/decode-log.h>
 

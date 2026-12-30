@@ -22,7 +22,7 @@
 #ifndef __BRCM_SOC_PM_H__
 #define __BRCM_SOC_PM_H__
 
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/io.h>
 #include <os/osdefs.h>
 

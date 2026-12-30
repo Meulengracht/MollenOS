@@ -20,7 +20,7 @@
 #include <ddk/devices/acpi.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <os/handle.h>
 #include <os/shm.h>
@@ -100,10 +100,14 @@ XhciHalt(
     command &= ~(XHCI_OP_USBCMD_RUN | XHCI_OP_USBCMD_INTERRUPTER);
     WRITE_VOLATILE(controller->OpRegisters->UsbCommand, command);
 
-    WaitForConditionWithFault(fault,
-            (READ_VOLATILE(controller->OpRegisters->UsbStatus) & XHCI_OP_USBSTS_HALTED) != 0,
-            250,
-            10);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(controller->OpRegisters->UsbStatus) & XHCI_OP_USBSTS_HALTED) != 0) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     return fault ? OS_ETIMEOUT : OS_EOK;
 }
 
@@ -123,18 +127,26 @@ XhciReset(
     command |= XHCI_OP_USBCMD_HCRESET;
     WRITE_VOLATILE(controller->OpRegisters->UsbCommand, command);
 
-    WaitForConditionWithFault(fault,
-            (READ_VOLATILE(controller->OpRegisters->UsbCommand) & XHCI_OP_USBCMD_HCRESET) == 0,
-            250,
-            10);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(controller->OpRegisters->UsbCommand) & XHCI_OP_USBCMD_HCRESET) == 0) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     if (fault) {
         return OS_ETIMEOUT;
     }
 
-    WaitForConditionWithFault(fault,
-            (READ_VOLATILE(controller->OpRegisters->UsbStatus) & XHCI_OP_USBSTS_NOT_READY) == 0,
-            250,
-            10);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(controller->OpRegisters->UsbStatus) & XHCI_OP_USBSTS_NOT_READY) == 0) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     return fault ? OS_ETIMEOUT : OS_EOK;
 }
 
@@ -168,10 +180,14 @@ __XhciDisableLegacySupport(
             // Set OS Owned and wait for firmware to clear BIOS Owned. Clear the
             // following control/status register to disable legacy SMIs.
             WRITE_VOLATILE(*capability, value | XHCI_LEGSUP_OS_OWNED);
-            WaitForConditionWithFault(fault,
-                    (READ_VOLATILE(*capability) & XHCI_LEGSUP_BIOS_OWNED) == 0,
-                    250,
-                    10);
+            fault = 1;
+            for (unsigned int attempt = 0; attempt < 250; attempt++) {
+                if ((READ_VOLATILE(*capability) & XHCI_LEGSUP_BIOS_OWNED) == 0) {
+                    fault = 0;
+                    break;
+                }
+                thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+            }
             if (fault) {
                 WARNING("XHCI: firmware did not release ownership before reset.");
             }
@@ -222,10 +238,14 @@ XhciRun(
     command |= XHCI_OP_USBCMD_RUN | XHCI_OP_USBCMD_INTERRUPTER;
     WRITE_VOLATILE(controller->OpRegisters->UsbCommand, command);
 
-    WaitForConditionWithFault(fault,
-            (READ_VOLATILE(controller->OpRegisters->UsbStatus) & XHCI_OP_USBSTS_HALTED) == 0,
-            250,
-            10);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(controller->OpRegisters->UsbStatus) & XHCI_OP_USBSTS_HALTED) == 0) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     return fault ? OS_ETIMEOUT : OS_EOK;
 }
 

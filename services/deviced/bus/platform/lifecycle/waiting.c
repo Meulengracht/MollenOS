@@ -24,7 +24,7 @@
  * that a known driver matches at NOTICE level, and logs one summary line.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <drivers.h>
 #include <string.h>
 

@@ -24,7 +24,7 @@
  * events, and a watermark event can be set again in between.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "engine.h"
 #include "registers.h"

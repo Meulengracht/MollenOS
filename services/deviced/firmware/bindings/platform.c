@@ -18,7 +18,7 @@
 
 #include <firmware/bindings/platform.h>
 #include <firmware/bindings/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // The page size of the rule for a grown register range, see __BoardRangeLength.
@@ -392,6 +392,7 @@ FdtDescribePlatformDevice(
         return OS_ENOTSUPPORTED;
     }
 
+    description.Base.Kind   = DeviceDescriptionPlatform;
     description.Base.Length = sizeof(description);
     description.Version = PLATFORM_DEVICE_VERSION;
     description.FirmwareNode = node->NodeOffset;

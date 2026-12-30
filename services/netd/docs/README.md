@@ -180,7 +180,7 @@ protocol assembly and `ifconfig` lifecycle.
 
 | Source | Responsibility |
 | --- | --- |
-| [ddk/byteorder.h](../../../librt/libddk/include/ddk/byteorder.h) | Reading and writing numbers in network byte order. The header is part of the DDK, since the drivers use the same helpers. |
+| [ddk/byteorder.h](../../../librt/libddk/system/include/ddk/byteorder.h) | Reading and writing numbers in network byte order. The header is part of the DDK, since the drivers use the same helpers. |
 | [ds/streambuffer.h](../../../librt/libds/include/ds/streambuffer.h) | The streambuffers that the pipes of a socket are. `streambuffer_packet_spans` gives the place of packet bytes in the ring, so the stack copies payloads between a pipe and a frame without a buffer in between. |
 | [netadapter.gr](../../../protocols/contracts/netadapter.gr) | Driver contract, wire structures and replay rules. |
 | [netconfig.gr](../../../protocols/netconfig.gr), [apps/ifconfig](../../../apps/ifconfig/main.c) | Contract of the network configuration service, and the tool that prints its answers. |

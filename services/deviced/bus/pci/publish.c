@@ -37,7 +37,7 @@
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/bus.h>
 #include <os/types/interrupt_controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -202,6 +202,7 @@ __PublishPciDevice(
     memset(device, 0, sizeof(BusDevice_t));
     device->Base.Id       = UUID_INVALID;
     device->Base.ParentId = pciDevice->Parent->DeviceId;
+    device->Base.Kind     = DeviceDescriptionBus;
     device->Base.Length   = sizeof(BusDevice_t);
 
     device->Base.VendorId  = pciDevice->Header->VendorId;
@@ -298,7 +299,7 @@ __PublishPciRoot(
     _In_ PciDevice_t* root)
 {
     DmDeviceRegistration_t registration = { .Kind = DmDeviceDescriptionGeneric };
-    Device_t               description = { .Length = sizeof(Device_t) };
+    Device_t               description = { .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t) };
     oserr_t                status;
 
     registration.Description = &description;

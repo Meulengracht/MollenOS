@@ -31,7 +31,7 @@
 #ifndef __FIRMWARE_DECODE_LOG_H__
 #define __FIRMWARE_DECODE_LOG_H__
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 /**
  * @brief Start a quiet section on this thread. Sections can nest.

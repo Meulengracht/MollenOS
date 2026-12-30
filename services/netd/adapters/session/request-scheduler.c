@@ -27,7 +27,7 @@
  * work behind it waits until the worker wakes for another reason.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "session-private.h"
 
 bool

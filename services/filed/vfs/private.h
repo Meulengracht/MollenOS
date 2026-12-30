@@ -19,7 +19,7 @@
 #ifndef __VFS_PRIVATE_H__
 #define __VFS_PRIVATE_H__
 
-#include <ddk/filesystem.h>
+#include <ddk/fs/filesystem.h>
 #include <ds/guid.h>
 #include <ds/hashtable.h>
 #include <os/usched/mutex.h>

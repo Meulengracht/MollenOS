@@ -21,8 +21,8 @@
 
 //#define __TRACE
 
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/client.h>
 #include <gracht/server.h>

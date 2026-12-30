@@ -23,7 +23,7 @@
 #ifndef __BCM_DISPLAY_MODULE_RECORD_FUTEX_H__
 #define __BCM_DISPLAY_MODULE_RECORD_FUTEX_H__
 
-#include <ddk/graphics/progress-record.h>
+#include <ddk/graphics/progress_record_layout.h>
 #include <os/osdefs.h>
 #include <os/types/async.h>
 

@@ -24,7 +24,7 @@
 
 #define __TRACE
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "../controller.h"
 #include "../registers.h"

@@ -44,7 +44,7 @@
 #include <ddk/graphics/backend.h>
 #include <graphics/v3d_hardware.h>
 #include <graphics/v3d_registers.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/io.h>
 
 // Most sessions, and most job slots for each session, the library sizes its

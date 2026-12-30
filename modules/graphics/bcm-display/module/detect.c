@@ -46,7 +46,7 @@
  * Detection without the module lock, and takes the lock for each change.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/time.h>
 #include <os/usched/job.h>
 #include <stdlib.h>

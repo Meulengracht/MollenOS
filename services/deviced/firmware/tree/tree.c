@@ -18,7 +18,7 @@
  * the blob, the reference count, and lookups and walks over the records.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

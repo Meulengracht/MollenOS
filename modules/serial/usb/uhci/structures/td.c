@@ -16,7 +16,7 @@
  */
 //#define __TRACE
 #define __need_minmax
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "../uhci.h"
 #include <stdlib.h>
 

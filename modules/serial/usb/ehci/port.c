@@ -22,7 +22,7 @@
  */
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "ehci.h"
 #include <assert.h>
 #include <threads.h>
@@ -93,7 +93,14 @@ HCIPortReset(
     // The reset process is actually complete when software reads a 
     // zero in the PortReset bit
     Temp = 0;
-    WaitForConditionWithFault(Temp, (READ_VOLATILE(EhciHci->OpRegisters->Ports[Index]) & EHCI_PORT_RESET) == 0, 250, 10);
+    Temp = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(EhciHci->OpRegisters->Ports[Index]) & EHCI_PORT_RESET) == 0) {
+            Temp = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     if (Temp != 0) {
         ERROR("EHCI::Host controller failed to reset the port in time.");
         return OS_EUNKNOWN;
@@ -202,7 +209,13 @@ HCIPortDisable(
 
     // Clear the enable bit without acknowledging pending port changes.
     EhciPortClearBits(legacy, index, EHCI_PORT_ENABLED);
-    WaitForConditionWithFault(fault,
-        !(READ_VOLATILE(legacy->OpRegisters->Ports[index]) & EHCI_PORT_ENABLED), 10, 1);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 10; attempt++) {
+        if (!(READ_VOLATILE(legacy->OpRegisters->Ports[index]) & EHCI_PORT_ENABLED)) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 1 * NSEC_PER_MSEC }, NULL);
+    }
     return fault ? OS_ETIMEOUT : OS_EOK;
 }

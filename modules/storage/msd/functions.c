@@ -21,9 +21,9 @@
 //#define __TRACE
 #define __need_minmax
 #include "msd.h"
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <os/handle.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/shm.h>
 #include <threads.h>

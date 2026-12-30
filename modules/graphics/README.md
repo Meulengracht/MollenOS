@@ -1009,7 +1009,7 @@ just before the session's first import (`GraphicsProgressRecordMake` in
 DMA context, so every CPU mapping of it is uncached. The service opens CPU
 access on it with `BeginCpu` once and keeps it open for the life of the
 record. Its layout is `GraphicsProgressRecord_t` in
-`ddk/graphics/progress-record.h`, which a reader includes:
+`ddk/graphics/progress_record_layout.h`, which a reader includes:
 
 | Field | Meaning |
 | --- | --- |

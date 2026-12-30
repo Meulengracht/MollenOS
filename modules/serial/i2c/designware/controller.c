@@ -35,7 +35,7 @@
 
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/usched/mutex.h>
 #include <os/usched/usched.h>

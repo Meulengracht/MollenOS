@@ -24,7 +24,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/hashtable.h>
 #include <errno.h>
 #include "symbols.h"

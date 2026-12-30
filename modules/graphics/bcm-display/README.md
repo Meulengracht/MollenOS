@@ -112,7 +112,7 @@ Both paths export reusable read/write SHM grant tokens restricted to the caller'
 
 ## Render sources and held presents
 
-The module can wait for the GPU jobs that render an image before it shows the image (stage 4 of `docs/display-render-wait-design.md`, mechanism R4). It gives display-common the render source calls of `module/render.c`, so its devices report bit 0 of `DisplayDeviceInfo.Features` and serve `attach_render_source` and `present_rendered` (version 2 of `display.gr`). A render source is the progress record of the graphics session that imported the image's shared token: one page that only the graphics service writes, with the request ID of the newest job the session accepted and the request ID up to which every job has ended (`ddk/graphics/progress-record.h`).
+The module can wait for the GPU jobs that render an image before it shows the image (stage 4 of `docs/display-render-wait-design.md`, mechanism R4). It gives display-common the render source calls of `module/render.c`, so its devices report bit 0 of `DisplayDeviceInfo.Features` and serve `attach_render_source` and `present_rendered` (version 2 of `display.gr`). A render source is the progress record of the graphics session that imported the image's shared token: one page that only the graphics service writes, with the request ID of the newest job the session accepted and the request ID up to which every job has ended (`ddk/graphics/progress_record_layout.h`).
 
 `Attach` only queues the request and wakes the setup job. It never calls deviced or the graphics service, because it runs in a request of the display contract and must not wait. The setup job (`BcmDisplayRenderSetupJob`, a usched job started by `OnLoad`) takes one queued request at a time:
 

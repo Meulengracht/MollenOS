@@ -41,9 +41,9 @@
  */
 
 #include <ddk/devices/clock.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/mutex.h>
 #include <stdlib.h>
 

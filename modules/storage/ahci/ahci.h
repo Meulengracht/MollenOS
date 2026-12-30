@@ -27,11 +27,12 @@
 #define _AHCI_H_
 
 #include <ddk/devices/bus.h>
-#include <ddk/storage.h>
+#include <ddk/storage/storage.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ds/list.h>
 #include <os/types/handle.h>
-#include <ddk/dma.h>
+#include <os/types/register.h>
+#include <ddk/dma/dma.h>
 #include <os/barrier.h>
 #include <os/spinlock.h>
 

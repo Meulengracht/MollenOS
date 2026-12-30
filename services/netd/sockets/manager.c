@@ -29,12 +29,12 @@
 //#define __TRACE
 
 #include <os/convert/grants.h>
-#include <ddk/service-caller.h>
+#include <ddk/service/caller.h>
 #include <internal/_tls.h>
 #include <os/notification_queue.h>
 #include <os/handle.h>
 #include <os/grants.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "domains/domains.h"
 #include <inet/local.h>
 #include "manager.h"

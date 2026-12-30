@@ -16,7 +16,7 @@
  *
  * The packed firmware description of one device node, or of the node and the
  * nodes below it, as drivers receive it through OSIOCTLREQUEST_FIRMWARE_NODE. The layout is described in
- * ddk/devices/firmware-node.h. Everything here reads the device tree only. No
+ * ddk/devices/firmware_node.h. Everything here reads the device tree only. No
  * hardware is touched, and no binding is decoded.
  */
 
@@ -24,7 +24,7 @@
 #define __FIRMWARE_NODE_H__
 
 #include <firmware/tree/tree.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 
 /**
  * @brief Write one window of the description of a node.

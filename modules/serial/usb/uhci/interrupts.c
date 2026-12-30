@@ -24,7 +24,7 @@
 
 #include <os/mollenos.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ddk/usb-hci/manager.h>

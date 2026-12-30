@@ -25,7 +25,7 @@
  */
 
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "e1000e.h"
 

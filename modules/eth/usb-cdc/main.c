@@ -32,9 +32,9 @@
 #include <ctt_driver_service_server.h>
 #include <ctt_netadapter_service.h>
 #include <ctt_usbhost_service_client.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <usb/convert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <internal/_utils.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>

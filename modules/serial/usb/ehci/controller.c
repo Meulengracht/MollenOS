@@ -24,7 +24,7 @@
 #define __TRACE
 
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/barrier.h>
 #include <os/device.h>
 #include <ddk/usb-hci/hci.h>
@@ -226,7 +226,7 @@ EhciDisableLegacySupport(
         // Follow the extended capability list to find USB legacy support.
         while (1) {
             // Retrieve capability id
-            if (DeviceIoctlEx(Controller->Base.Device->Id, DEVICEMANAGER_IOCTL_EXT_READ, eecp, &capId, 1) != OS_EOK) {
+            if (DeviceBusReadConfig(Controller->Base.Device->Id, eecp, 1, &capId) != OS_EOK) {
                 return;
             }
 
@@ -236,7 +236,7 @@ EhciDisableLegacySupport(
             }
 
             // Read the next capability offset.
-            if (DeviceIoctlEx(Controller->Base.Device->Id, DEVICEMANAGER_IOCTL_EXT_READ, eecp + 0x1, &nextEecp, 1) != OS_EOK) {
+            if (DeviceBusReadConfig(Controller->Base.Device->Id, eecp + 0x1, 1, &nextEecp) != OS_EOK) {
                 return;
             }
 
@@ -252,7 +252,7 @@ EhciDisableLegacySupport(
         // Only continue if Id == 0x01
         if (capId == 0x01) {
             size_t Zero = 0;
-            if (DeviceIoctlEx(Controller->Base.Device->Id, DEVICEMANAGER_IOCTL_EXT_READ, eecp + 0x2, &semaphore, 1) != OS_EOK) {
+            if (DeviceBusReadConfig(Controller->Base.Device->Id, eecp + 0x2, 1, &semaphore) != OS_EOK) {
                 return;
             }
 
@@ -260,13 +260,13 @@ EhciDisableLegacySupport(
             if (semaphore & 0x1) {
                 // Set the OS semaphore at EECP+3 to request control from BIOS.
                 size_t One = 0x1;
-                if (DeviceIoctlEx(Controller->Base.Device->Id, DEVICEMANAGER_IOCTL_EXT_WRITE, eecp + 0x3, &One, 1) != OS_EOK) {
+                if (DeviceBusWriteConfig(Controller->Base.Device->Id, eecp + 0x3, 1, One) != OS_EOK) {
                     return;
                 }
 
                 // Wait for BIOS to clear its semaphore.
                 while (One++) {
-                    if (DeviceIoctlEx(Controller->Base.Device->Id, DEVICEMANAGER_IOCTL_EXT_READ, eecp + 0x2, &semaphore, 1) != OS_EOK) {
+                    if (DeviceBusReadConfig(Controller->Base.Device->Id, eecp + 0x2, 1, &semaphore) != OS_EOK) {
                         return;
                     }
                     if ((semaphore & 0x1) == 0) {
@@ -280,7 +280,7 @@ EhciDisableLegacySupport(
                 }
                 One = 1;
                 while (One++) {
-                    if (DeviceIoctlEx(Controller->Base.Device->Id, DEVICEMANAGER_IOCTL_EXT_READ, eecp + 0x3, &semaphore, 1) != OS_EOK) {
+                    if (DeviceBusReadConfig(Controller->Base.Device->Id, eecp + 0x3, 1, &semaphore) != OS_EOK) {
                         return;
                     }
                     if ((semaphore & 0x1) == 1) {
@@ -295,7 +295,7 @@ EhciDisableLegacySupport(
             }
 
             // Disable SMI by setting all lower 16 bits to 0 of EECP+4
-            if (DeviceIoctlEx(Controller->Base.Device->Id, DEVICEMANAGER_IOCTL_EXT_WRITE, eecp + 0x4, &Zero, 2) != OS_EOK) {
+            if (DeviceBusWriteConfig(Controller->Base.Device->Id, eecp + 0x4, 2, Zero) != OS_EOK) {
                 return;
             }
         }
@@ -318,7 +318,14 @@ EhciHalt(
     WRITE_VOLATILE(Controller->OpRegisters->UsbCommand, TemporaryValue);
 
     // Wait for the active-bits to clear
-    WaitForConditionWithFault(Fault, (READ_VOLATILE(Controller->OpRegisters->UsbStatus) & 0xC000) == 0, 250, 10);
+    Fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(Controller->OpRegisters->UsbStatus) & 0xC000) == 0) {
+            Fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     if (Fault) {
         ERROR("EHCI-Failure: Failed to stop scheduler, Command Register: 0x%x - Status: 0x%x",
             Controller->OpRegisters->UsbCommand, Controller->OpRegisters->UsbStatus);
@@ -335,7 +342,14 @@ EhciHalt(
 
     // Wait for the halted bit before reporting that DMA has stopped.
     Fault = 0;
-    WaitForConditionWithFault(Fault, (READ_VOLATILE(Controller->OpRegisters->UsbStatus) & EHCI_STATUS_HALTED) != 0, 250, 10);
+    Fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(Controller->OpRegisters->UsbStatus) & EHCI_STATUS_HALTED) != 0) {
+            Fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     if (Fault) {
         ERROR("EHCI-Failure: Failed to stop controller, Command Register: 0x%x - Status: 0x%x",
             Controller->OpRegisters->UsbCommand, Controller->OpRegisters->UsbStatus);
@@ -376,7 +390,14 @@ EhciReset(
     WRITE_VOLATILE(Controller->OpRegisters->UsbCommand, TemporaryValue);
 
     // Wait for signal to deassert
-    WaitForConditionWithFault(Fault, (READ_VOLATILE(Controller->OpRegisters->UsbCommand) & EHCI_COMMAND_HCRESET) == 0, 250, 10);
+    Fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(Controller->OpRegisters->UsbCommand) & EHCI_COMMAND_HCRESET) == 0) {
+            Fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     if (Fault) {
         ERROR("EHCI-Failure: Reset signal won't deassert, waiting one last long wait",
             Controller->OpRegisters->UsbCommand, Controller->OpRegisters->UsbStatus);

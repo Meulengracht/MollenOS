@@ -21,8 +21,8 @@
 
 #define __TRACE
 
-#include <ddk/service-caller.h>
-#include <ddk/utils.h>
+#include <ddk/service/caller.h>
+#include <os/syslog.h>
 #include <os/types/capabilities.h>
 #include <os/usched/mutex.h>
 #include <vfs/shutdown.h>

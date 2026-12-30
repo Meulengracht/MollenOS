@@ -25,7 +25,7 @@
 #include <bus/pci/host-private.h>
 #include <firmware/bindings/pci.h>
 #include <os/types/acpi_pci.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 oserr_t

@@ -20,7 +20,7 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 #include <bus/pci/host-private.h>

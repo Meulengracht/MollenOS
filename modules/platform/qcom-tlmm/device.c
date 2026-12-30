@@ -88,7 +88,7 @@
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/mutex.h>
 #include <stdio.h>
 #include <string.h>

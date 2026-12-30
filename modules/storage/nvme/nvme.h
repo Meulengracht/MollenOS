@@ -37,9 +37,9 @@
 #define __NVME_H__
 
 #include <ddk/devices/bus.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/storage.h>
+#include <ddk/storage/storage.h>
 #include <ds/list.h>
 #include <gracht/server.h>
 #include <os/usched/cond.h>

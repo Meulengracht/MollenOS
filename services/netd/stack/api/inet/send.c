@@ -61,7 +61,7 @@
 
 #include "inet-private.h"
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // Reads packets without waiting. The stack worker never blocks.

@@ -22,8 +22,8 @@
  * again.
  */
 
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "adma.h"

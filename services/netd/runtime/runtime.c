@@ -23,7 +23,7 @@
 #include "runtime-private.h"
 #include "protocols.h"
 #include "../adapters/registry/registry.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <event.h>
 #include <io.h>
 #include <ioset.h>

@@ -433,7 +433,7 @@
 
 // PCI slot information, in PCI configuration space rather than the register
 // window [8]. Bits 2:0 give the BAR of the first slot, bits 6:4 the number of
-// slots minus one. Slot N uses BAR (first + N). Read it with DeviceIoctlEx.
+// slots minus one. Slot N uses BAR (first + N). Read it with DeviceBusReadConfig.
 #define SDHCI_PCI_SLOT_INFO                 0x40U
 #define SDHCI_PCI_SLOT_INFO_FIRST_BAR_MASK  0x07U
 #define SDHCI_PCI_SLOT_INFO_SLOTS_SHIFT     4U

@@ -17,12 +17,12 @@
 
 #define __TRACE
 
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/storage/convert.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>
 #include <internal/_utils.h>
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <vfs/storage.h>
 #include <ctt_storage_service_client.h>
 

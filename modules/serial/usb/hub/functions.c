@@ -18,7 +18,7 @@
 #define __TRACE
 
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <threads.h>
 #include "hub.h"
 
@@ -107,7 +107,7 @@ HubPowerOnPort(
                                    portIndex,
                                    HUB_FEATURE_PORT_POWER);
     TRACE("HubPowerOnPort complete: address=%u port=%u USB-status=%u",
-        hubDevice->Base->DeviceContext.device_address, portIndex, transferStatus);
+        hubDevice->Base->DeviceContext.DeviceAddress, portIndex, transferStatus);
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
         return OS_EDEVFAULT;
     }

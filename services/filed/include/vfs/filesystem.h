@@ -27,7 +27,7 @@
 #include <ds/hashtable.h>
 #include <ds/mstring.h>
 #include <os/usched/mutex.h>
-#include <ddk/filesystem.h>
+#include <ddk/fs/filesystem.h>
 
 struct VFSStorage;
 struct VFSInterface;

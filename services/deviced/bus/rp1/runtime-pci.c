@@ -21,7 +21,7 @@
 #include <bus/pci/config.h>
 #include <bus/pci/device.h>
 #include <internal/_syscalls.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "runtime-private.h"

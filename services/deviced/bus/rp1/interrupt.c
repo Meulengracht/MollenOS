@@ -26,7 +26,7 @@
 
 #include <bus/rp1/interrupt.h>
 #include <bus/rp1/registers.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 static oserr_t

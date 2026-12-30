@@ -71,7 +71,7 @@
  * serializes all calls for one block.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "clocks.h"

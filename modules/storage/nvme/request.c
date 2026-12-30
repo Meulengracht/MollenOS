@@ -43,9 +43,9 @@
 
 #define __TRACE
 #include <ddk/io.h>
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <gracht/server.h>
 #include <os/shm.h>
 #include <os/types/storage.h>

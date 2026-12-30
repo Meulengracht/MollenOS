@@ -34,9 +34,9 @@
  */
 
 #include <ddk/devices/resources.h>
-#include <ddk/service.h>
-#include <ddk/utils.h>
-#include <ddk/convert.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
+#include <ddk/convert/device.h>
 #include <errno.h>
 #include <ioctl.h>
 #include <ioset.h>
@@ -204,7 +204,7 @@ __UseAcpiInterrupt(
     _InOut_ PS2Port_t* port,
     _In_    uuid_t     deviceId)
 {
-    Device_t source = { .Id = deviceId, .Length = sizeof(Device_t) };
+    Device_t source = { .Id = deviceId, .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t) };
     oserr_t  status;
 
     DeviceInterruptInitialize(&port->Interrupt, &source);

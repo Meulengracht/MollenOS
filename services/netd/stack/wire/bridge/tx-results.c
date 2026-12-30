@@ -24,7 +24,7 @@
  */
 
 #include "bridge-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 void
 NetBridgeOnTransmitted(

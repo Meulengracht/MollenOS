@@ -18,7 +18,7 @@
 #define __TRACE
 
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <threads.h>
 
 #include "xhci.h"
@@ -98,10 +98,14 @@ __RunReset(
         thrd_sleep(&(struct timespec) { .tv_nsec = XHCI_PORT_WARM_RESET_FIRST_WAIT_MS * NSEC_PER_MSEC }, NULL);
     }
 
-    WaitForConditionWithFault(fault,
-            (READ_VOLATILE(controller->Ports[index].StatusControl) & XHCI_PORT_STATUS_RESET) == 0,
-            250,
-            10);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 250; attempt++) {
+        if ((READ_VOLATILE(controller->Ports[index].StatusControl) & XHCI_PORT_STATUS_RESET) == 0) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+    }
     if (fault) {
         ERROR("XHCI::Host controller failed to %sreset port %i in time.", warm ? "warm " : "", index);
         return OS_ETIMEOUT;
@@ -229,7 +233,13 @@ HCIPortDisable(
     // clear in this write so pending changes remain set.
     WRITE_VOLATILE(xhci->Ports[index].StatusControl,
         (status & XHCI_PORT_STATUS_RW_MASK) | XHCI_PORT_STATUS_ENABLED);
-    WaitForConditionWithFault(fault,
-        !(READ_VOLATILE(xhci->Ports[index].StatusControl) & XHCI_PORT_STATUS_ENABLED), 10, 1);
+    fault = 1;
+    for (unsigned int attempt = 0; attempt < 10; attempt++) {
+        if (!(READ_VOLATILE(xhci->Ports[index].StatusControl) & XHCI_PORT_STATUS_ENABLED)) {
+            fault = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 1 * NSEC_PER_MSEC }, NULL);
+    }
     return fault ? OS_ETIMEOUT : OS_EOK;
 }

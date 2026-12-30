@@ -23,7 +23,7 @@
  */
 
 #include "core-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // Tells if the bridge holds a received buffer that the worker has not taken.
 static bool

@@ -17,7 +17,7 @@
 
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 #include "xhci.h"

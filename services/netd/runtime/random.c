@@ -21,7 +21,7 @@
 
 #include "random.h"
 #include "../stack/base/util/nettime.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <time.h>
 
 // The constants of splitmix64, which turns a counter into well mixed 64-bit

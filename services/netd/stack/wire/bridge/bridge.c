@@ -21,7 +21,7 @@
  */
 
 #include "bridge-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 // The adapter code and the stack each define the size of an Ethernet header and

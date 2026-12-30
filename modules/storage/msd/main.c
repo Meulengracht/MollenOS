@@ -21,8 +21,9 @@
  */
 //#define __TRACE
 
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <ddk/storage/convert.h>
+#include <os/syslog.h>
 #include <ioset.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>

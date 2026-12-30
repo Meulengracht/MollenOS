@@ -50,7 +50,7 @@
 #include <bus/acpi/bus.h>
 #include <bus/acpi/bus-log.h>
 #include <bus/acpi/device.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/acpi/devices.h>
 #include <stdarg.h>
 #include <stdio.h>

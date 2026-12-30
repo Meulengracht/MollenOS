@@ -27,9 +27,9 @@
 #define __need_minmax
 #include <assert.h>
 #include "dispatch.h"
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <os/handle.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "manager.h"
 #include <stdlib.h>
 #include <string.h>

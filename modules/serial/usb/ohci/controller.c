@@ -26,7 +26,7 @@
 #include <os/handle.h>
 #include <os/mollenos.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/barrier.h>
 #include <os/device.h>
 #include "ohci.h"
@@ -267,14 +267,28 @@ OHCITakeControl(
         WRITE_VOLATILE(Controller->Registers->HcCommandStatus, Temp);
 
         // Wait for firmware to clear the interrupt routing bit.
-        WaitForConditionWithFault(i, (READ_VOLATILE(Controller->Registers->HcControl) & OHCI_CONTROL_IR) == 0, 250, 10);
+        i = 1;
+        for (unsigned int attempt = 0; attempt < 250; attempt++) {
+            if ((READ_VOLATILE(Controller->Registers->HcControl) & OHCI_CONTROL_IR) == 0) {
+                i = 0;
+                break;
+            }
+            thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+        }
 
         if (i != 0) {
             // Firmware timed out. Try clearing the IR bit directly.
             Temp = READ_VOLATILE(Controller->Registers->HcControl);
             Temp &= ~OHCI_CONTROL_IR;
             WRITE_VOLATILE(Controller->Registers->HcControl, Temp);
-            WaitForConditionWithFault(i, (READ_VOLATILE(Controller->Registers->HcControl) & OHCI_CONTROL_IR) == 0, 250, 10);
+            i = 1;
+            for (unsigned int attempt = 0; attempt < 250; attempt++) {
+                if ((READ_VOLATILE(Controller->Registers->HcControl) & OHCI_CONTROL_IR) == 0) {
+                    i = 0;
+                    break;
+                }
+                thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
+            }
             if (i != 0) {
                 ERROR("failed to clear routing bit");
                 ERROR("SMM Won't give us the Controller, we're backing down >(");
@@ -356,7 +370,14 @@ OHCIReset(
 
     // Reset should finish within 10 ms. Allow up to 50 ms for slow controllers.
     TRACE(" > Resetting controller");
-    WaitForConditionWithFault(i, (READ_VOLATILE(Controller->Registers->HcCommandStatus) & OHCI_COMMAND_RESET) == 0, 50, 1);
+    i = 1;
+    for (unsigned int attempt = 0; attempt < 50; attempt++) {
+        if ((READ_VOLATILE(Controller->Registers->HcCommandStatus) & OHCI_COMMAND_RESET) == 0) {
+            i = 0;
+            break;
+        }
+        thrd_sleep(&(struct timespec) { .tv_nsec = 1 * NSEC_PER_MSEC }, NULL);
+    }
 
     // Stop setup if reset timed out.
     if (i != 0) {

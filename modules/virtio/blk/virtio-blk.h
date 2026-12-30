@@ -30,7 +30,7 @@
 
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/storage.h>
+#include <ddk/storage/storage.h>
 #include <ds/list.h>
 #include <gracht/server.h>
 #include <os/shm.h>

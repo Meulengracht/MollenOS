@@ -17,11 +17,11 @@
  * The GPIO line request of a driver (OSIOCTLREQUEST_GPIO_LINE): a driver
  * makes a line an output, sets its level or reads it, for a line that its
  * device's own node or a node below it names. See "GPIO lines of a driver"
- * in consumer.h and ddk/devices/gpio-line.h.
+ * in consumer.h and ddk/devices/gpio_line.h.
  */
 
-#include <ddk/devices/gpio-line.h>
-#include <ddk/utils.h>
+#include <ddk/devices/gpio_line.h>
+#include <os/syslog.h>
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/gpio.h>
 #include <dependency/owners.h>

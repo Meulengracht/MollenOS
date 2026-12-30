@@ -38,7 +38,7 @@
 
 #include "output-private.h"
 #include "../../base/types/ipdefs.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 // The largest flow label, which is an IPv6 field of 20 bits.

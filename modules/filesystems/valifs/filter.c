@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <ddk/initrd.h>
+#include <ddk/system/initrd.h>
 #include <errno.h>
 #include <vafs/reader.h>
 #include <zstd.h>

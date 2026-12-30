@@ -24,7 +24,7 @@
 
 #include <bus/platform/records.h>
 #include <bus/platform/lifecycle/waiting.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <firmware/tree/shared-tree.h>
 #include <os/usched/job.h>
 

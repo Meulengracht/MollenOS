@@ -19,8 +19,8 @@
 
 #define __need_minmax
 #include <errno.h>
-#include <ddk/initrd.h>
-#include <ddk/utils.h>
+#include <ddk/system/initrd.h>
+#include <os/syslog.h>
 #include <discover.h>
 #include <os/memory.h>
 #include <stdio.h>

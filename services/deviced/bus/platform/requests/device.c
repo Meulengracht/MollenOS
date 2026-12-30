@@ -27,7 +27,7 @@
  * device with these operations.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <core/io.h>
 
 #include <dependency/consumer/consumer.h>

@@ -19,7 +19,7 @@
  */
 
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/usched/job.h>
 #include <string.h>
@@ -109,12 +109,11 @@ E1000eConfigRead(
     size_t  value = 0;
     oserr_t status;
 
-    status = DeviceIoctlEx(
+    status = DeviceBusReadConfig(
         controller->Device->Base.Id,
-        DEVICEMANAGER_IOCTL_EXT_READ,
         offset,
-        &value,
-        width
+        width,
+        &value
     );
     if (status != OS_EOK) {
         WARNING("e1000e %u: reading PCI configuration offset 0x%x failed: %u",
