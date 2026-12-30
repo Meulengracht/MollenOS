@@ -1,0 +1,14 @@
+driver:
+  # Access device registers, handle hardware interrupts, and inhibit syslogd
+  # framebuffer drawing before resetting the VirtIO-GPU device.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
+    - console-inhibit
+
+  type:
+    - class: 0
+    - subclass: 0
+  vendors:
+    - 0x1af4:
+      - 0x1050
