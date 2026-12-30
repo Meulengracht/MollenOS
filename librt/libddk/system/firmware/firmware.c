@@ -19,7 +19,7 @@
  */
 
 #include <internal/_syscalls.h>
-#include <ddk/firmware.h>
+#include <ddk/firmware/firmware.h>
 #include <os/memory.h>
 
 oserr_t

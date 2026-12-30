@@ -19,7 +19,7 @@
 #ifndef __ETHERNET_MAC_H__
 #define __ETHERNET_MAC_H__
 
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 
 /**
  * @brief Frame storage mapped for both CPU copies and MAC DMA access.

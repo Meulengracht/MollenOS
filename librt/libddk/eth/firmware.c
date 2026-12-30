@@ -25,7 +25,7 @@
  */
 
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include <ddk/eth/firmware.h>

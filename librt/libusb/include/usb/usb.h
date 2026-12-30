@@ -26,7 +26,7 @@
 #include <ddk/bufferpool.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/usb.h>
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <ds/mstring.h>
 #include <usb/definitions.h>
 
@@ -179,7 +179,7 @@ extern BufferPool_t* UsbRetrievePool(void);
 extern void
 UsbTransferInitialize(
         _In_ USBTransfer_t*             transfer,
-        _In_ usb_device_context_t*      device,
+        _In_ UsbDeviceContext_t*      device,
         _In_ usb_endpoint_descriptor_t* endpoint,
         _In_ enum USBTransferType       type,
         _In_ enum USBTransferDirection  direction,
@@ -214,7 +214,7 @@ UsbTransferInitialize(
  */
 extern oserr_t
 UsbTransferQueue(
-        _In_  usb_device_context_t* deviceContext,
+        _In_  UsbDeviceContext_t* deviceContext,
         _In_  USBTransfer_t*        transfer,
         _In_  uint32_t              timeoutMs,
         _Out_ enum USBTransferCode* transferResultOut,
@@ -231,7 +231,7 @@ UsbTransferQueue(
  */
 extern oserr_t
 UsbTransferQueuePeriodic(
-        _In_  usb_device_context_t* deviceContext,
+        _In_  UsbDeviceContext_t* deviceContext,
         _In_  USBTransfer_t*        transfer,
         _Out_ uuid_t*               transferIdOut);
 
@@ -247,7 +247,7 @@ UsbTransferQueuePeriodic(
  */
 extern oserr_t
 UsbTransferResetPeriodic(
-        _In_ usb_device_context_t* deviceContext,
+        _In_ UsbDeviceContext_t* deviceContext,
         _In_ uuid_t                transferId);
 
 /**
@@ -262,7 +262,7 @@ UsbTransferResetPeriodic(
  */
 extern oserr_t
 UsbTransferDequeuePeriodic(
-        _In_ usb_device_context_t* deviceContext,
+        _In_ UsbDeviceContext_t* deviceContext,
         _In_ uuid_t                transferId);
 
 /**
@@ -321,7 +321,7 @@ UsbHubDisablePort(
  */
 extern enum USBTransferCode
 UsbSetAddress(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   address);
 
 /**
@@ -385,7 +385,7 @@ typedef struct UsbPipe {
  */
 extern oserr_t
 UsbPipeOpen(
-    _In_  usb_device_context_t*       deviceContext,
+    _In_  UsbDeviceContext_t*       deviceContext,
     _In_  const UsbPipeDescription_t* description,
     _Out_ UsbPipe_t*                  pipeOut);
 
@@ -445,7 +445,7 @@ UsbPipeClose(
  */
 extern enum USBTransferCode
 UsbGetDeviceDescriptor(
-	_In_ usb_device_context_t*    deviceContext,
+	_In_ UsbDeviceContext_t*    deviceContext,
     _In_ usb_device_descriptor_t* deviceDescriptor);
 
 /**
@@ -466,7 +466,7 @@ UsbGetDeviceDescriptor(
  */
 extern enum USBTransferCode
 UsbGetConfigDescriptorBytes(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  uint8_t               configurationIndex,
     _Out_ uint8_t**             bytesOut,
     _Out_ uint16_t*             lengthOut);
@@ -508,7 +508,7 @@ UsbDescriptorWalkNext(
  */
 extern enum USBTransferCode
 UsbGetConfigDescriptor(
-	_In_ usb_device_context_t*       deviceContext,
+	_In_ UsbDeviceContext_t*       deviceContext,
 	_In_ int                         configurationIndex,
     _In_ usb_device_configuration_t* configuration);
 
@@ -518,7 +518,7 @@ UsbGetConfigDescriptor(
  */
 extern enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-	_In_ usb_device_context_t*       deviceContext,
+	_In_ UsbDeviceContext_t*       deviceContext,
     _In_ usb_device_configuration_t* configuration);
 
 extern void
@@ -534,7 +534,7 @@ UsbFreeConfigDescriptor(
  */
 extern enum USBTransferCode
 UsbSetConfiguration(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   configurationValue);
 
 /**
@@ -545,7 +545,7 @@ UsbSetConfiguration(
  */
 extern enum USBTransferCode
 UsbSetInterface(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               interfaceNumber,
     _In_ uint8_t               alternateSetting);
     
@@ -554,7 +554,7 @@ UsbSetInterface(
  * stored in the given descriptor storage. */
 extern enum USBTransferCode
 UsbGetStringLanguages(
-	_In_ usb_device_context_t*    deviceContext,
+	_In_ UsbDeviceContext_t*    deviceContext,
     _In_ usb_string_descriptor_t* descriptor);
 
 /**
@@ -563,7 +563,7 @@ UsbGetStringLanguages(
  */
 extern enum USBTransferCode
 UsbGetStringDescriptor(
-	_In_  usb_device_context_t* deviceContext,
+	_In_  UsbDeviceContext_t* deviceContext,
     _In_  size_t                languageId,
     _In_  size_t                stringIndex,
     _Out_ mstring_t**           stringOut);
@@ -572,7 +572,7 @@ UsbGetStringDescriptor(
  * Indicates to an usb-device that we want to request a feature/state disabled. */
 extern enum USBTransferCode
 UsbClearFeature(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               Target, 
     _In_ uint16_t              Index, 
     _In_ uint16_t              Feature);
@@ -581,7 +581,7 @@ UsbClearFeature(
  * Indicates to an usb-device that we want to request a feature/state enabled. */
 extern enum USBTransferCode
 UsbSetFeature(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
 	_In_ uint8_t               Target, 
 	_In_ uint16_t              Index, 
     _In_ uint16_t              Feature);
@@ -604,7 +604,7 @@ UsbSetFeature(
  */
 extern enum USBTransferCode
 UsbExecutePacket(
-        _In_ usb_device_context_t* deviceContext,
+        _In_ UsbDeviceContext_t* deviceContext,
         _In_ uint8_t               direction,
         _In_ uint8_t               type,
         _In_ uint8_t               valueLow,
@@ -627,7 +627,7 @@ UsbExecutePacket(
  * another command of the device is running. The caller can try again later. */
 extern oserr_t
 UsbEndpointReset(
-	_In_ usb_device_context_t* deviceContext, 
+	_In_ UsbDeviceContext_t* deviceContext, 
     _In_ uint8_t               endpointAddress);
 
 /**
@@ -749,6 +749,6 @@ UsbQueryController(
 DDKDECL(oserr_t,
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
-    _In_ usb_device_context_t* device));
+    _In_ UsbDeviceContext_t* device));
 
 #endif //!_USB_INTERFACE_H_

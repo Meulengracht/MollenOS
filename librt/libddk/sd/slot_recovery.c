@@ -52,7 +52,7 @@
  * Threading: everything here runs on the controller worker.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "slot_private.h"
 
 // The recovery window, the recovery that slows the bus down and the one that

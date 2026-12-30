@@ -22,7 +22,7 @@
  */
 
 #include <ddk/byteorder.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include <ddk/sd/firmware.h>
@@ -97,7 +97,7 @@ __ReadFlags(
     _In_  size_t                      count,
     _Out_ uint32_t*                   mask)
 {
-    uint32_t present;
+    bool     present;
     size_t   i;
     oserr_t  oserr;
 

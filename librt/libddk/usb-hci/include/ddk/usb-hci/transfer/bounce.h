@@ -21,7 +21,7 @@
 #ifndef __USB_TRANSFER_BOUNCE_H__
 #define __USB_TRANSFER_BOUNCE_H__
 
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 
 #define USB_BOUNCE_SLOT_SIZE 64U
 

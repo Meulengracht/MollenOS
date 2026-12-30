@@ -27,7 +27,7 @@
 #include <arch/types.h>
 #include <component/cpu.h>
 #include <debug.h>
-#include <interrupts/bus_handler.h>
+#include <interrupts/bus_handler_internal.h>
 #include "internal.h"
 
 void

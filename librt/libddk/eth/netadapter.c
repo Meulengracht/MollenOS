@@ -16,9 +16,9 @@
  *
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/mutex.h>
-#include <ddk/service-caller.h>
+#include <ddk/service/caller.h>
 #include <internal/_utils.h>
 #include <io.h>
 #include <stdlib.h>

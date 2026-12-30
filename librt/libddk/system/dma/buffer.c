@@ -19,7 +19,7 @@
  * DMACreateStorage, ordinary SHM with the CPU cache policy of the device.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/shm.h>
 #include <internal/_shm.h>

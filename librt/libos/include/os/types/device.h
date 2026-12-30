@@ -59,7 +59,7 @@ enum OSIOCtlRequest {
     // its properties and its direct children, and with a depth of 1 to 3 also
     // the nodes below it down to that many levels. Does not touch the
     // hardware, so it works before the device is prepared. The argument is a
-    // DeviceFirmwareNodeRequest from ddk/devices/firmware-node.h.
+    // DeviceFirmwareNodeRequest from ddk/devices/firmware_node.h.
     OSIOCTLREQUEST_FIRMWARE_NODE       = 11 | __IOCTL_IN,
     // Resets a prepared device: its bus releases the reset lines the device
     // holds and takes them again. Clocks, power, DMA and interrupts stay. The
@@ -72,7 +72,7 @@ enum OSIOCtlRequest {
     OSIOCTLREQUEST_CLOCK_MIN_RATE      = 13 | __IOCTL_IN,
     // Tells the platform firmware to stop driving the display. Only the
     // driver of a prepared display scaler may ask. The argument must be one
-    // uint32_t set to zero. See ddk/devices/display.h.
+    // uint32_t set to zero. See ddk/devices/display_firmware.h.
     OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE = 14,
     // Returns one connection of a device to a controller. For an ACPI device
     // that is a GPIO or serial bus controller from its _CRS, with the counts
@@ -84,14 +84,14 @@ enum OSIOCtlRequest {
     // Evaluates one object of the driver's own ACPI device: _DSM, or a name
     // that does not start with an underscore, found directly below the
     // device in the namespace. The argument is a DeviceAcpiEvaluateRequest
-    // from ddk/devices/acpi-evaluate.h with the name and the arguments, and
+    // from ddk/devices/acpi_evaluate.h with the name and the arguments, and
     // the result is written back into it. The ACPI device of a PCI function is
     // the one whose _ADR names it.
     OSIOCTLREQUEST_ACPI_EVALUATE       = 16 | __IOCTL_IN,
     // Makes a GPIO line an output, sets its level or reads it, for a line
     // that the device's own node or a node below it names. The device must
     // be prepared. The argument is a DeviceGpioLineRequest from
-    // ddk/devices/gpio-line.h, and the level of a read is written back into
+    // ddk/devices/gpio_line.h, and the level of a read is written back into
     // it.
     OSIOCTLREQUEST_GPIO_LINE           = 17 | __IOCTL_IN
 };

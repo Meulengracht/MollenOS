@@ -25,7 +25,7 @@
 #include <assert.h>
 #include <os/barrier.h>
 #include <usb/usb.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/mollenos.h>
 #include <ddk/usb-hci/scheduler/scheduler.h>
 

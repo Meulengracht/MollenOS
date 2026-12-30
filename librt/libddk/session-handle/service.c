@@ -45,7 +45,7 @@
  *    left, which works without the registration.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <internal/_tls.h>
 #include <os/grants.h>

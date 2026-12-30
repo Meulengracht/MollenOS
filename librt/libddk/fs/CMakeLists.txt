@@ -14,6 +14,13 @@ set (GENERATED_SOURCES
 )
 set_source_files_properties (${GENERATED_SOURCES} PROPERTIES GENERATED TRUE)
 
+add_library (ddk-fs-headers INTERFACE)
+target_include_directories (ddk-fs-headers
+    INTERFACE
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_PREFIX}/include>"
+)
+
 add_ddk_library (ddk-fs
     SOURCES
         ${GENERATED_SOURCES}

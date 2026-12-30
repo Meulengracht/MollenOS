@@ -27,8 +27,8 @@
 #include <usb/convert.h>
 #include <internal/_gracht.h>
 #include <internal/_shm_transfer.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <os/convert/grants.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include "os/services/process.h"
@@ -140,18 +140,18 @@ __AwaitAnswerOrForget(
  */
 static enum __TransferBufferState
 __CancelTransfer(
-    _In_ usb_device_context_t*          device,
+    _In_ UsbDeviceContext_t*          device,
     _In_ struct gracht_message_context* context,
     _In_ uuid_t                         transferID)
 {
-    struct vali_link_message cancel = VALI_MSG_INIT_HANDLE(device->controller_driver_id);
+    struct vali_link_message cancel = VALI_MSG_INIT_HANDLE(device->ControllerDriverId);
     oserr_t                  cancelStatus;
     oserr_t                  status;
 
     // Every path below abandons the queue request, so its late answer is
     // dropped by the IPC client.
     if (ctt_usbhost_dequeue(GetGrachtClient(), &cancel.base, OSProcessCurrentID(),
-            device->controller_device_id, transferID) != 0) {
+            device->ControllerDeviceId, transferID) != 0) {
         TRACE("__CancelTransfer: transfer %u: the cancel request could not be sent", transferID);
         (void)gracht_client_abandon(GetGrachtClient(), context);
         return TRANSFER_BUFFER_IN_USE;
@@ -232,7 +232,7 @@ UsbRetrievePool(void)
 void
 UsbTransferInitialize(
     _In_ USBTransfer_t*             transfer,
-    _In_ usb_device_context_t*      device,
+    _In_ UsbDeviceContext_t*      device,
     _In_ usb_endpoint_descriptor_t* endpoint,
     _In_ enum USBTransferType       type,
     _In_ enum USBTransferDirection  direction,
@@ -243,7 +243,7 @@ UsbTransferInitialize(
 {
     // A NULL endpoint selects the device's control endpoint.
     uint8_t  endpointAddress   = endpoint ? USB_ENDPOINT_ADDRESS(endpoint->Address) : 0;
-    uint16_t endpointMps       = endpoint ? USB_ENDPOINT_MPS(endpoint) : device->device_mps;
+    uint16_t endpointMps       = endpoint ? USB_ENDPOINT_MPS(endpoint) : device->DeviceMps;
     uint8_t  endpointBandwidth = endpoint ? USB_ENDPOINT_BANDWIDTH(endpoint) : 0;
     uint8_t  endpointInterval  = endpoint ? USB_ENDPOINT_INTERVAL(endpoint) : 0;
     
@@ -252,10 +252,10 @@ UsbTransferInitialize(
     memset(transfer, 0, sizeof(USBTransfer_t));
     transfer->Type                    = type;
     transfer->Direction               = direction;
-    transfer->Speed                   = device->speed;
-    transfer->Address.HubAddress      = device->hub_address;
-    transfer->Address.PortAddress     = device->port_address;
-    transfer->Address.DeviceAddress   = device->device_address;
+    transfer->Speed                   = device->Speed;
+    transfer->Address.HubAddress      = device->HubAddress;
+    transfer->Address.PortAddress     = device->PortAddress;
+    transfer->Address.DeviceAddress   = device->DeviceAddress;
     transfer->Address.EndpointAddress = endpointAddress;
     transfer->MaxPacketSize           = endpointMps;
     transfer->Flags                   = flags;
@@ -285,7 +285,7 @@ UsbTransferInitialize(
  */
 static oserr_t
 __QueueTransfer(
-    _In_  usb_device_context_t*       device,
+    _In_  UsbDeviceContext_t*       device,
     _In_  USBTransfer_t*              transfer,
     _In_  uuid_t                      transferID,
     _In_  bool                        periodic,
@@ -294,7 +294,7 @@ __QueueTransfer(
     _Out_ size_t*                     bytesOut,
     _Out_ enum __TransferBufferState* bufferStateOut)
 {
-    struct vali_link_message     msg = VALI_MSG_INIT_HANDLE(device->controller_driver_id);
+    struct vali_link_message     msg = VALI_MSG_INIT_HANDLE(device->ControllerDriverId);
     struct ctt_usb_transfer      description;
     SHMTransfer_t                buffer;
     enum ctt_usb_transfer_status result = CTT_USB_TRANSFER_STATUS_NORESPONSE;
@@ -331,7 +331,7 @@ __QueueTransfer(
         rpcStatus = ctt_usbhost_queue_periodic(
             GetGrachtClient(), &msg.base,
             OSProcessCurrentID(),
-            device->controller_device_id,
+            device->ControllerDeviceId,
             transferID,
             &description
         );
@@ -339,7 +339,7 @@ __QueueTransfer(
         rpcStatus = ctt_usbhost_queue(
             GetGrachtClient(), &msg.base,
             OSProcessCurrentID(),
-            device->controller_device_id,
+            device->ControllerDeviceId,
             transferID,
             &description
         );
@@ -396,7 +396,7 @@ cleanup:
 
 oserr_t
 UsbTransferQueue(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  USBTransfer_t*        transfer,
     _In_  uint32_t              timeoutMs,
     _Out_ enum USBTransferCode* transferResultOut,
@@ -429,7 +429,7 @@ UsbTransferQueue(
 
 oserr_t
 UsbTransferQueuePeriodic(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  USBTransfer_t*        transfer,
     _Out_ uuid_t*               transferIdOut)
 {
@@ -459,15 +459,15 @@ UsbTransferQueuePeriodic(
 
 oserr_t
 UsbTransferResetPeriodic(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uuid_t                transferId)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->ControllerDriverId);
     oserr_t                  status;
     int                      rpcStatus;
 
     rpcStatus = ctt_usbhost_reset_periodic(GetGrachtClient(), &msg.base, OSProcessCurrentID(),
-        deviceContext->controller_device_id, transferId);
+        deviceContext->ControllerDeviceId, transferId);
     if (rpcStatus != 0) {
         return OS_EUNKNOWN;
     }
@@ -488,15 +488,15 @@ UsbTransferResetPeriodic(
 
 oserr_t
 UsbTransferDequeuePeriodic(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uuid_t                transferId)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->ControllerDriverId);
     oserr_t                  status;
     int                      rpcStatus;
 
     rpcStatus = ctt_usbhost_dequeue(GetGrachtClient(), &msg.base, OSProcessCurrentID(),
-        deviceContext->controller_device_id, transferId);
+        deviceContext->ControllerDeviceId, transferId);
     if (rpcStatus != 0) {
         return OS_EUNKNOWN;
     }
@@ -518,11 +518,11 @@ UsbTransferDequeuePeriodic(
 
 oserr_t
 UsbPipeOpen(
-    _In_  usb_device_context_t*       deviceContext,
+    _In_  UsbDeviceContext_t*       deviceContext,
     _In_  const UsbPipeDescription_t* description,
     _Out_ UsbPipe_t*                  pipeOut)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->ControllerDriverId);
     struct ctt_usb_pipe      pipe = { 0 };
     SHMTransfer_t            pool;
     bool                     isIn = (description->EndpointAddress & USB_ENDPOINT_ADDRESS_IN) != 0;
@@ -554,19 +554,19 @@ UsbPipeOpen(
         goto cleanup;
     }
 
-    pipe.hub_address      = deviceContext->hub_address;
-    pipe.port_address     = deviceContext->port_address;
-    pipe.device_address   = deviceContext->device_address;
+    pipe.hub_address      = deviceContext->HubAddress;
+    pipe.port_address     = deviceContext->PortAddress;
+    pipe.device_address   = deviceContext->DeviceAddress;
     pipe.endpoint_address = USB_ENDPOINT_ADDRESS(description->EndpointAddress);
     pipe.direction        = isIn ? CTT_USB_TRANSFER_DIRECTION_IN : CTT_USB_TRANSFER_DIRECTION_OUT;
-    pipe.speed            = (enum ctt_usb_speed)deviceContext->speed;
+    pipe.speed            = (enum ctt_usb_speed)deviceContext->Speed;
     pipe.max_packet_size  = description->MaxPacketSize;
     pipe.max_burst        = description->MaxBurst;
     pipe.slot_size        = description->SlotSize;
     pipe.slot_count       = description->SlotCount;
 
     if (ctt_usbhost_open_pipe(GetGrachtClient(), &msg.base,
-            deviceContext->controller_device_id, &pipe) != 0) {
+            deviceContext->ControllerDeviceId, &pipe) != 0) {
         status = OS_EUNKNOWN;
         goto cleanup;
     }
@@ -583,8 +583,8 @@ UsbPipeOpen(
 
     if (status == OS_EOK) {
         *pipeOut = (UsbPipe_t) {
-            .ControllerDriverId = deviceContext->controller_driver_id,
-            .ControllerDeviceId = deviceContext->controller_device_id,
+            .ControllerDriverId = deviceContext->ControllerDriverId,
+            .ControllerDeviceId = deviceContext->ControllerDeviceId,
             .ID                 = pipeId,
             .SlotLimit          = slotLimit
         };
@@ -734,15 +734,15 @@ UsbHubQueryPort(
 
 oserr_t
 UsbEndpointReset(
-	_In_ usb_device_context_t* deviceContext, 
+	_In_ UsbDeviceContext_t* deviceContext, 
     _In_ uint8_t               endpointAddress)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->ControllerDriverId);
     oserr_t                  status;
 
-    if (ctt_usbhost_reset_endpoint(GetGrachtClient(), &msg.base, deviceContext->controller_device_id,
-            deviceContext->hub_address, deviceContext->port_address,
-            deviceContext->device_address, endpointAddress) != 0) {
+    if (ctt_usbhost_reset_endpoint(GetGrachtClient(), &msg.base, deviceContext->ControllerDeviceId,
+            deviceContext->HubAddress, deviceContext->PortAddress,
+            deviceContext->DeviceAddress, endpointAddress) != 0) {
         return OS_EUNKNOWN;
     }
 
@@ -762,7 +762,7 @@ UsbEndpointReset(
 
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -878,14 +878,14 @@ UsbExecutePacket(
 
 enum USBTransferCode
 UsbSetAddress(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   address)
 {
     enum USBTransferCode status;
 
     TRACE("UsbSetAddress()");
 
-    if (deviceContext->device_address != 0) {
+    if (deviceContext->DeviceAddress != 0) {
         return USBTRANSFERCODE_INVALID;
     }
 
@@ -896,7 +896,7 @@ UsbSetAddress(
 
 enum USBTransferCode
 UsbGetDeviceDescriptor(
-	_In_ usb_device_context_t*    deviceContext,
+	_In_ UsbDeviceContext_t*    deviceContext,
     _In_ usb_device_descriptor_t* deviceDescriptor)
 {
     const size_t DESCRIPTOR_SIZE = 0x12; // Device descriptors are 18 bytes.
@@ -1096,7 +1096,7 @@ ParseConfigurationDescriptor(
 
 enum USBTransferCode
 UsbGetConfigDescriptorBytes(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  uint8_t               configurationIndex,
     _Out_ uint8_t**             bytesOut,
     _Out_ uint16_t*             lengthOut)
@@ -1105,15 +1105,15 @@ UsbGetConfigDescriptorBytes(
     enum USBTransferCode    status;
     uint16_t                length = 0;
     uint8_t*                bytes;
-    bool                    isSelected = configurationIndex == deviceContext->configuration_index;
+    bool                    isSelected = configurationIndex == deviceContext->ConfigurationIndex;
 
     *bytesOut  = NULL;
     *lengthOut = 0;
 
     // The length of the selected configuration is kept in the device context,
     // so only the first read of it needs the header on its own.
-    if (isSelected && deviceContext->configuration_length > sizeof(usb_config_descriptor_t)) {
-        length = deviceContext->configuration_length;
+    if (isSelected && deviceContext->ConfigurationLength > sizeof(usb_config_descriptor_t)) {
+        length = deviceContext->ConfigurationLength;
     }
 
     if (length == 0) {
@@ -1149,7 +1149,7 @@ UsbGetConfigDescriptorBytes(
     }
 
     if (isSelected) {
-        deviceContext->configuration_length = length;
+        deviceContext->ConfigurationLength = length;
     }
     *bytesOut  = bytes;
     *lengthOut = length;
@@ -1158,7 +1158,7 @@ UsbGetConfigDescriptorBytes(
 
 enum USBTransferCode
 UsbGetConfigDescriptor(
-	_In_ usb_device_context_t*       deviceContext,
+	_In_ UsbDeviceContext_t*       deviceContext,
 	_In_ int                         configurationIndex,
     _In_ usb_device_configuration_t* configuration)
 {
@@ -1191,10 +1191,10 @@ UsbGetConfigDescriptor(
 
 enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-	_In_ usb_device_context_t*       deviceContext,
+	_In_ UsbDeviceContext_t*       deviceContext,
     _In_ usb_device_configuration_t* configuration)
 {
-    return UsbGetConfigDescriptor(deviceContext, deviceContext->configuration_index, configuration);
+    return UsbGetConfigDescriptor(deviceContext, deviceContext->ConfigurationIndex, configuration);
 }
 
 void
@@ -1223,7 +1223,7 @@ UsbFreeConfigDescriptor(
 
 enum USBTransferCode
 UsbSetConfiguration(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   configurationValue)
 {
     enum USBTransferCode status;
@@ -1236,7 +1236,7 @@ UsbSetConfiguration(
 
 enum USBTransferCode
 UsbSetInterface(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               interfaceNumber,
     _In_ uint8_t               alternateSetting)
 {
@@ -1248,7 +1248,7 @@ UsbSetInterface(
 
 enum USBTransferCode
 UsbGetStringLanguages(
-	_In_ usb_device_context_t*    deviceContext,
+	_In_ UsbDeviceContext_t*    deviceContext,
     _In_ usb_string_descriptor_t* descriptor)
 {
     enum USBTransferCode status;
@@ -1261,7 +1261,7 @@ UsbGetStringLanguages(
 
 enum USBTransferCode
 UsbGetStringDescriptor(
-	_In_  usb_device_context_t* deviceContext,
+	_In_  UsbDeviceContext_t* deviceContext,
     _In_  size_t                languageId,
     _In_  size_t                stringIndex,
     _Out_ mstring_t**           stringOut)
@@ -1322,7 +1322,7 @@ UsbGetStringDescriptor(
 
 enum USBTransferCode
 UsbClearFeature(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               Target, 
     _In_ uint16_t              Index, 
     _In_ uint16_t              Feature)
@@ -1337,7 +1337,7 @@ UsbClearFeature(
 
 enum USBTransferCode
 UsbSetFeature(
-	_In_ usb_device_context_t* deviceContext,
+	_In_ UsbDeviceContext_t* deviceContext,
 	_In_ uint8_t               Target, 
 	_In_ uint16_t              Index, 
     _In_ uint16_t              Feature)
@@ -1353,9 +1353,9 @@ UsbSetFeature(
 oserr_t
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(device->controller_driver_id);
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(device->ControllerDriverId);
     oserr_t                  status;
     oserr_t                  detachStatus;
 
@@ -1366,9 +1366,9 @@ UsbDetachDevice(
     // port can be enumerated again.
     if (ctt_usbhost_device_detach(GetGrachtClient(), &msg.base,
             controllerId,
-            device->hub_address,
-            device->port_address,
-            device->device_address) != 0) {
+            device->HubAddress,
+            device->PortAddress,
+            device->DeviceAddress) != 0) {
         TRACE("UsbDetachDevice: the detach request could not be sent");
         return OS_EUNKNOWN;
     }

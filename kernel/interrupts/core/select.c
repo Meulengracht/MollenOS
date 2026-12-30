@@ -26,7 +26,7 @@
 
 #include <assert.h>
 #include <debug.h>
-#include <interrupts/controller.h>
+#include <interrupts/controller_internal.h>
 #include "internal.h"
 
 // Tells whether a slot is a better choice than the best one so far. Each penalty

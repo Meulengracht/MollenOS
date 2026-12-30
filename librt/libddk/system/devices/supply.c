@@ -61,9 +61,9 @@ oserr_t
 DeviceSupplySetState(
     _In_ uuid_t      device,
     _In_ const char* name,
-    _In_ int         on)
+    _In_ bool        enabled)
 {
-    struct DeviceSupplyRequest request = { .Value = on ? 1 : 0 };
+    struct DeviceSupplyRequest request = { .Value = enabled ? 1 : 0 };
 
     return __SupplyRequest(device, name, DeviceSupplyOperationSetState, &request);
 }

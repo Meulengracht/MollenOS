@@ -23,8 +23,8 @@
  */
 
 #include <ctt_i2c_service_server.h>
-#include <ddk/service-caller.h>
-#include <ddk/utils.h>
+#include <ddk/service/caller.h>
+#include <os/syslog.h>
 #include <gracht/server.h>
 #include <os/convert/grants.h>
 #include <stdatomic.h>

@@ -16,7 +16,7 @@
  *
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "netadapter-private.h"
 

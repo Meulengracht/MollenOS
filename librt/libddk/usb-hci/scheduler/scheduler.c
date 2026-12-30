@@ -19,7 +19,7 @@
 #define __need_static_assert
 
 #include <assert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/mollenos.h>
 #include <stdlib.h>
 #include <string.h>

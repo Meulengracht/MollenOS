@@ -24,7 +24,7 @@
 #include <os/types/shm.h>
 #include <os/spinlock.h>
 #include <threads.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ds/list.h>
 
 #include "bounce.h"

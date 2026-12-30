@@ -19,7 +19,7 @@
  * mappings are created in region.c.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/dma/region.h>
 #include <os/shm.h>
 #include <internal/_shm.h>

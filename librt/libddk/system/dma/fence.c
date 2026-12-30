@@ -17,8 +17,8 @@
 
 //#define __TRACE
 
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 
 oserr_t
 DMABeginUseFenced(

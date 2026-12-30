@@ -29,6 +29,7 @@
 #include <ds/list.h>
 #include <os/spinlock.h>
 #include <os/types/device.h>
+#include <os/types/register.h>
 #include <usb/usb.h>
 
 #include "types.h"

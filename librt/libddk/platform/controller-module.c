@@ -19,7 +19,7 @@
  * host of the module. See controller-module.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <ddk/platform/controller-module.h>
 

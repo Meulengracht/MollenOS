@@ -19,7 +19,8 @@
 #ifndef __FS_COMMON_H__
 #define __FS_COMMON_H__
 
-#include <ddk/filesystem.h>
+#include <ddk/fs/filesystem.h>
+#include <ddk/storage/storage.h>
 
 /**
  * @brief Reads sectors from the filesystem's storage into a shared buffer.

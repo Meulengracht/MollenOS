@@ -21,7 +21,7 @@
 
 #include <arch/thread.h>
 #include <interrupts/bus_handler.h>
-#include <interrupts/bus_handler.h>
+#include <interrupts/bus_handler_internal.h>
 #include <interrupts/resources.h>
 #include <debug.h>
 #include <heap.h>

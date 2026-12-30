@@ -18,7 +18,7 @@ The folders build as libraries that depend on each other in one direction:
 `group` uses `core`, `core` uses `bus_handler` and `controller`, and
 `bus_handler` uses `resources`. A folder never calls one above it. A folder
 with several files has an `internal.h` for them, and a folder that others call
-has an `include/interrupts_<name>/` header for the folders above it. The headers for the rest of the kernel are in
+has an `include/interrupts/` header for the folders above it (with `_internal.h` suffixes where a name would match a public header). The headers for the rest of the kernel are in
 `kernel/include/interrupts/`, and the hooks that an architecture must provide
 are in `kernel/include/arch/interrupts.h`.
 

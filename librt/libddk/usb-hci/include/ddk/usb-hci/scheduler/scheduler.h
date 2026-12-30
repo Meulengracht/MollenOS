@@ -23,8 +23,9 @@
 #define __USB_SCHEDULER__
 
 #include <ddk/ddkdefs.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <os/spinlock.h>
+#include <os/types/register.h>
 
 #define FRAME_TIME_USECS                1000L
 #define FRAME_TIME_BITS                 12000L

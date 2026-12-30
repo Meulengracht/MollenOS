@@ -17,7 +17,7 @@
  * Wrapper for OSIOCTLREQUEST_FIRMWARE_NODE, and the checks and accessors for
  * the description it returns: the device's own node (version 1), or the node
  * and the nodes below it (version 2). The layouts are described in
- * ddk/devices/firmware-node.h.
+ * ddk/devices/firmware_node.h.
  *
  * Logging: every refused answer or description is logged once, with the
  * values that failed the check. An accessor logs only a malformed property.
@@ -25,8 +25,8 @@
  */
 
 #include <ddk/byteorder.h>
-#include <ddk/devices/firmware-node.h>
-#include <ddk/utils.h>
+#include <ddk/devices/firmware_node.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <stdlib.h>
 #include <string.h>
@@ -419,7 +419,7 @@ oserr_t
 DeviceFirmwareNodeFlag(
     _In_  const DeviceFirmwareNode_t* node,
     _In_  const char*                 name,
-    _Out_ uint32_t*                   present)
+    _Out_ bool*                       present)
 {
     uint32_t length;
 
@@ -429,7 +429,7 @@ DeviceFirmwareNodeFlag(
     }
 
     if (DeviceFirmwareNodeProperty(node, name, &length) == NULL) {
-        *present = 0;
+        *present = false;
         return OS_EOK;
     }
 
@@ -439,7 +439,7 @@ DeviceFirmwareNodeFlag(
         ERROR("DeviceFirmwareNodeFlag: property %s has %u bytes, expected none", name, length);
         return OS_EINVALPARAMS;
     }
-    *present = 1;
+    *present = true;
     return OS_EOK;
 }
 

@@ -21,11 +21,11 @@
 //#define __TRACE
 
 #include <os/types/interrupt_group.h>
-#include <ddk/types/interrupt-source.h>
+#include <ddk/types/interrupt_source.h>
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/interrupts/pci.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <internal/_syscalls.h>
 #include <internal/_utils.h>
@@ -137,9 +137,10 @@ DeviceInterruptInitialize(
     
     if (device != NULL) {
         interrupt->DeviceId = device->Id;
-        if (device->Length == sizeof(BusDevice_t)) {
+        if (device->Kind == DeviceDescriptionBus && device->Length == sizeof(BusDevice_t)) {
             bus = (const BusDevice_t*)device;
-            interrupt->IsPci = bus->Type == BusTypePci;
+            interrupt->BusKind = (bus->Type == BusTypePci) ?
+                DeviceInterruptBusPci : DeviceInterruptBusGeneric;
             interrupt->Line.Line = bus->InterruptLine;
             interrupt->Line.Pin = bus->InterruptPin;
             interrupt->Line.AcpiConform = bus->InterruptAcpiConform;
@@ -152,7 +153,7 @@ DeviceInterruptSelectSource(
     _InOut_ DeviceInterrupt_t* interrupt,
     _In_    uint32_t           index)
 {
-    if (interrupt == NULL || interrupt->IsPci) {
+    if (interrupt == NULL || interrupt->BusKind == DeviceInterruptBusPci) {
         return OS_EINVALPARAMS;
     }
 
@@ -277,8 +278,8 @@ __InterruptAllocate(
     if (interrupt->State != NULL) {
         return OS_EBUSY;
     }
-    TRACE("__InterruptAllocate(device=%u, source=%u, count=%u/%u, pci=%u)",
-          interrupt->DeviceId, interrupt->SourceIndex, minimum, optimal, interrupt->IsPci);
+    TRACE("__InterruptAllocate(device=%u, source=%u, count=%u/%u, busKind=%u)",
+          interrupt->DeviceId, interrupt->SourceIndex, minimum, optimal, interrupt->BusKind);
 
     // Allocate the state before anything is reserved. If undoing a failed
     // allocation fails as well, the state is what lets the driver call
@@ -290,7 +291,7 @@ __InterruptAllocate(
         return OS_EOOM;
     }
 
-    if (interrupt->IsPci) {
+    if (interrupt->BusKind == DeviceInterruptBusPci) {
         status = __InterruptPciReserve(interrupt, minimum, optimal, pciModes, &result, &state->PciMode);
     } else {
         status = __ReserveSourceGroup(interrupt, minimum, &result, &state->PlatformSource);
@@ -683,7 +684,7 @@ DeviceInterruptEnable(
     // The kernel and the bus driver have both confirmed delivery, so a second
     // Enable can return right away.
     state->Delivery = InterruptDeliveryEnabled;
-    if (interrupt->IsPci) {
+    if (interrupt->BusKind == DeviceInterruptBusPci) {
         NOTICE("PCI IRQ enabled: device=%u allocation=%u mode=0x%x count=%u",
                interrupt->DeviceId, state->Handle, state->PciMode, interrupt->Count);
     }

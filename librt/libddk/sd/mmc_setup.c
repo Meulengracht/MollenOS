@@ -94,7 +94,7 @@
  * steps follows mmc_init_card in Linux drivers/mmc/core/mmc.c (v6.18).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "mmc_setup.h"
 #include "setup.h"
 #include <string.h>

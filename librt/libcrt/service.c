@@ -20,7 +20,7 @@
 
 #define __TRACE
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <gracht/server.h>

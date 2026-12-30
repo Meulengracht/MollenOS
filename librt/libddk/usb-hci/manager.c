@@ -22,8 +22,8 @@
 //#define __TRACE
 
 #include <assert.h>
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <os/barrier.h>
 #include <ds/hashtable.h>
 #include <event.h>

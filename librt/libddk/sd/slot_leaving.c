@@ -35,7 +35,7 @@
  * Threading: everything here runs on the controller worker.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include "slot_private.h"
 
 // While the adapter still hands back memory, for example during a cleanup

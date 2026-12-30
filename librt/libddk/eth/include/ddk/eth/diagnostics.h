@@ -23,7 +23,7 @@
 // the call site. Errors needed to diagnose a failed device use ERROR or WARNING
 // directly so disabling these diagnostics does not hide them.
 #ifdef VALI_ETHERNET_DIAGNOSTICS
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #define ETHERNET_LOG(...) NOTICE(__VA_ARGS__)
 #else
 // Arguments are not evaluated when diagnostics are disabled.

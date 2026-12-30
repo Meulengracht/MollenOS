@@ -82,7 +82,7 @@ add_library(ddk-system
 add_dependencies(ddk-system service_clients)
 target_include_directories(ddk-system
     PUBLIC
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>"
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_PREFIX}/include>"
 )
 
@@ -104,5 +104,5 @@ install(TARGETS ddk-system
     RUNTIME DESTINATION bin
     INCLUDES DESTINATION include
 )
-install(DIRECTORY ../include/ DESTINATION include)
+install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY ../../../protocols/ DESTINATION share/vali/protocols)

@@ -35,7 +35,7 @@
 #ifndef __SD_STORAGE_H__
 #define __SD_STORAGE_H__
 
-#include <ddk/storage.h>
+#include <ddk/storage/storage.h>
 #include <ctt_storage_service.h>
 #include <sys_storage_service.h>
 

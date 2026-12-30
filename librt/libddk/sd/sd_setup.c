@@ -63,7 +63,7 @@
  * Specification.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/sd/sd_commands.h>
 #include "sd_setup.h"
 #include "setup.h"

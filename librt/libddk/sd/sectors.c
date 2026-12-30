@@ -64,7 +64,7 @@
  * Specification, unless they name JESD84-B51, the JEDEC eMMC standard.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/sd/sd_commands.h>
 #include <ddk/sd/sectors.h>
 

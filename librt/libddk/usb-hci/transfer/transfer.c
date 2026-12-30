@@ -19,9 +19,8 @@
 #define __need_static_assert
 
 #include <assert.h>
-#include <ddk/convert.h>
 #include <usb/convert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/shm.h>
 #include <ddk/usb-hci/hci.h>

@@ -18,9 +18,9 @@
 #define __TRACE
 
 #include <ioset.h>
-#include <ddk/convert.h>
+#include <ddk/fs/convert.h>
 #include <os/convert/grants.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/fs/common.h>
 #include <os/handle.h>
 #include <os/shm.h>

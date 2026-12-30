@@ -28,7 +28,7 @@ include_directories (
     ../librt/libgracht/include
     ../librt/libacpi/source/include
     ../librt/libds/include
-    ../librt/libddk/include
+    ../librt/libddk/system/include
     ../librt/libos/include
     ../librt/libc/include
 )

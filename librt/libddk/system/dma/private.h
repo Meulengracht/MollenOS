@@ -18,7 +18,7 @@
 #ifndef __DDK_DMA_PRIVATE_H__
 #define __DDK_DMA_PRIVATE_H__
 
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <os/types/shm.h>
 #include <os/types/dma_attachment.h>
 #include <os/types/syscall.h>

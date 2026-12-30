@@ -15,11 +15,11 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Wrapper for OSIOCTLREQUEST_ACPI_EVALUATE: builds the packed arguments,
- * sends the request and reads the packed result (ddk/devices/acpi-evaluate.h).
+ * sends the request and reads the packed result (ddk/devices/acpi_evaluate.h).
  * deviced checks the arguments of a request with the same checks.
  */
 
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <os/device.h>
 #include <string.h>
 

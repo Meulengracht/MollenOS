@@ -10,7 +10,7 @@
  * but never creates device storage does not need the DMA calls of the DDK.
  */
 #include "private.h"
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <stdlib.h>
 
 oserr_t

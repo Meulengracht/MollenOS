@@ -27,7 +27,7 @@
 #define __need_static_assert
 #include <os/barrier.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/memory.h>
 #include <stddef.h>
 #include <stdlib.h>

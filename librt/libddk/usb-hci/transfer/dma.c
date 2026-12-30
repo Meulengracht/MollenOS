@@ -19,7 +19,7 @@
 #include <os/handle.h>
 #include <os/memory.h>
 #include <os/shm.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 

@@ -16,7 +16,7 @@
  */
 
 
-#include <ddk/dma/attachment.h>
+#include <ddk/dma/manager.h>
 #include <internal/_syscalls.h>
 #include <string.h>
 

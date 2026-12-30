@@ -18,13 +18,13 @@
 
 //#define __TRACE
 
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/storage/convert.h>
+#include <os/syslog.h>
 #include <ddk/fs/common.h>
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>
 #include <internal/_utils.h>
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <os/services/lookup.h>
 #include <os/services/process.h>
 #include <os/services/file.h>

@@ -57,7 +57,7 @@ extern char *sprintf();               /* Sun includes don't define sprintf */
 
 /*  Declare the interface, including the requested buffer size type,
     long.  */
-#include <ddk/bytepool.h>
+#include "bytepool.h"
 
 /* Type for size arguments to memxxx()
  * functions such as memcmp(). */

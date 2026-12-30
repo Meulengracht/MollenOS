@@ -44,7 +44,7 @@ add_library(libcrt
 )
 target_include_directories(
     libcrt PRIVATE
-    ../libddk/include
+    ../libddk/system/include
     ../libgracht/include
     ../libds/include
     ../libos/include

@@ -18,7 +18,7 @@
  *
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/convert/grants.h>
 #include <os/memory.h>
 #include <stdlib.h>

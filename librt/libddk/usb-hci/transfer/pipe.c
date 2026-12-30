@@ -20,10 +20,9 @@
 //#define __TRACE
 #define __need_minmax
 
-#include <ddk/convert.h>
 #include <usb/convert.h>
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <os/convert/grants.h>
 #include <os/handle.h>
 #include <os/memory.h>

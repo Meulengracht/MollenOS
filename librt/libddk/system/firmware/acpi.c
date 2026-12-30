@@ -18,14 +18,15 @@
  */
 
 #include <internal/_syscalls.h>
-#include <ddk/acpi.h>
-#include <ddk/firmware.h>
+#include <ddk/firmware/acpi.h>
+#include <ddk/firmware/acpi/tables.h>
+#include <ddk/firmware/firmware.h>
 #include <stdlib.h>
 #include <string.h>
 
 oserr_t
 AcpiQueryStatus(
-    _In_ AcpiDescriptor_t* descriptor)
+    _Out_ AcpiDescriptor_t* descriptor)
 {
     OSFirmwareInfo_t info;
     oserr_t          oserr;

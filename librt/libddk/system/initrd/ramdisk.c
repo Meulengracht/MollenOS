@@ -18,7 +18,7 @@
  */
 
 #include <internal/_syscalls.h>
-#include <ddk/initrd.h>
+#include <ddk/system/initrd.h>
 
 oserr_t
 InitrdMap(

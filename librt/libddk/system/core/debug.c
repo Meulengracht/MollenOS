@@ -19,7 +19,7 @@
  * Debugger support. Gives a debugger access to the memory of another thread.
  */
 
-#include <ddk/debug.h>
+#include <ddk/system/debug.h>
 #include <internal/_syscalls.h>
 
 oserr_t

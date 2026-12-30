@@ -22,8 +22,8 @@
 //#define __TRACE
 
 #include <ddk/bufferpool.h>
-#include <ddk/bytepool.h>
-#include <ddk/utils.h>
+#include "../third_party/bget/bytepool.h"
+#include <os/syslog.h>
 #include <os/shm.h>
 #include <os/mollenos.h>
 #include <limits.h>

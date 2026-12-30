@@ -2,7 +2,7 @@ if (__BUILD_UNIT_TESTS)
     set (KMEM_INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
         ${CMAKE_SOURCE_DIR}/librt/libds/include
-        ${CMAKE_SOURCE_DIR}/librt/libddk/include
+        ${CMAKE_SOURCE_DIR}/librt/libddk/system/include
         ${CMAKE_SOURCE_DIR}/librt/libos/include
         ${CMAKE_SOURCE_DIR}/boot/include
     )

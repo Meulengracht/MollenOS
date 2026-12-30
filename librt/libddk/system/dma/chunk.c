@@ -20,8 +20,8 @@
  * needs no private DMA structures.
  */
 
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 

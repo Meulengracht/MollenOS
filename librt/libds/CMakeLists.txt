@@ -18,7 +18,7 @@ if (__BUILD_UNIT_TESTS)
     add_subdirectory(mstring)
 
     add_library(libds ${LIBDS_SRCS} support/ds.c)
-    target_include_directories(libds PRIVATE ../libddk/include ../libos/include ../../testing/include)
+    target_include_directories(libds PRIVATE ../libddk/system/include ../libos/include ../../testing/include)
     target_include_directories(libds PUBLIC include)
     target_link_libraries(libds PUBLIC mstring)
 
@@ -34,7 +34,7 @@ add_subdirectory(mstring)
 
 # Configure include paths
 set (SHARED_INCLUDES
-        ../libddk/include
+        ../libddk/system/include
         ../libos/include
         ../libc/include
         ./include

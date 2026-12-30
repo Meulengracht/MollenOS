@@ -16,6 +16,13 @@ if (NOT DEFINED GRAPHICS_GRACHT_TARGET)
     set (GRAPHICS_GRACHT_TARGET gracht)
 endif ()
 
+add_library (ddk-graphics-headers INTERFACE)
+target_include_directories (ddk-graphics-headers
+    INTERFACE
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_PREFIX}/include>"
+)
+
 add_ddk_library (ddk-graphics-core
     SOURCES
         service.c
@@ -65,8 +72,6 @@ if (VALI_BUILD)
     # os/convert/grants.h includes the generated process service header. The
     # host harness generates that header as part of its contract_servers.
     add_dependencies (ddk-graphics service_clients)
-    # ddk-system gives the layout of the progress record (ddk/graphics/progress-record.h).
-    target_link_libraries (ddk-graphics-core PUBLIC ddk-system)
     target_include_directories (ddk-graphics-core
         PUBLIC
             "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../libos/include>"

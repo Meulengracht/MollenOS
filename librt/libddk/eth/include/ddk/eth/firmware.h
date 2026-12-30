@@ -19,7 +19,7 @@
  * the PHY that the driver sends itself (firmware-reset.c).
  *
  * The reader takes the node set of the MAC (DeviceFirmwareTreeRead in
- * ddk/devices/firmware-node.h): the MAC's own node and the nodes below it.
+ * ddk/devices/firmware_node.h): the MAC's own node and the nodes below it.
  * The PHY must be one of them, named by the MAC's "phy-handle". A PHY may sit
  * directly below the MAC, which then is its MDIO bus (the RP1 GEM, depth 1),
  * or below an MDIO node that is a child of the MAC (GENET, depth 2).
@@ -28,8 +28,8 @@
 #ifndef __ETHERNET_FIRMWARE_H__
 #define __ETHERNET_FIRMWARE_H__
 
-#include <ddk/devices/firmware-node.h>
-#include <ddk/devices/gpio-line.h>
+#include <ddk/devices/firmware_node.h>
+#include <ddk/devices/gpio_line.h>
 
 /**
  * @brief How the MAC and the PHY are wired, from "phy-mode" or
@@ -90,7 +90,7 @@ enum EthernetResetSource {
 
 /**
  * @brief The reset line of the PHY and the times of its pulse.
- * Line names the line for the GPIO line request (ddk/devices/gpio-line.h),
+ * Line names the line for the GPIO line request (ddk/devices/gpio_line.h),
  * valid unless Source is EthernetResetNone. AssertUs is how long the line
  * stays asserted, and DeassertUs how long the PHY needs after the release
  * before it answers on MDIO, both in microseconds.

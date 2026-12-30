@@ -5,7 +5,7 @@
 #include <ddk/graphics/job.h>
 #include <ddk/graphics/wait.h>
 #include <os/buffer_access.h>
-#include <ddk/graphics/progress-record.h>
+#include <ddk/graphics/progress_record_layout.h>
 
 struct GraphicsSessionSlot;
 struct GraphicsContextSlot;

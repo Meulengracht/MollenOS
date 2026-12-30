@@ -20,7 +20,7 @@
 
 #include <assert.h>
 #include <os/barrier.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/mollenos.h>
 #include <string.h>
 #include <usb/usb.h>

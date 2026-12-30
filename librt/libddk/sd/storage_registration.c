@@ -38,8 +38,8 @@
  * the adapter's Registration fields, the IDs in its descriptor and the host.
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <internal/_utils.h>
 
 #include <sys_storage_service_client.h>

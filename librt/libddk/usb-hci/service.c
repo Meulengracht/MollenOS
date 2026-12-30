@@ -31,8 +31,8 @@
 #include <ctt_usbhub_service_server.h>
 #include <io.h>
 #include <os/types/device.h>
-#include <ddk/utils.h>
-#include <ddk/convert.h>
+#include <os/syslog.h>
+#include <ddk/convert/device.h>
 
 extern gracht_server_t* __crt_get_module_server(void);
 

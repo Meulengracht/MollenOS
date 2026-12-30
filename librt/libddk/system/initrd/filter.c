@@ -21,7 +21,7 @@
 
 #include <errno.h>
 #include <limits.h>
-#include <ddk/initrd.h>
+#include <ddk/system/initrd.h>
 #include <vafs/reader.h>
 
 #include "../third_party/aplib/depacks.h"

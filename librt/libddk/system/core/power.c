@@ -18,7 +18,7 @@
  */
 
 #include <internal/_syscalls.h>
-#include <ddk/power.h>
+#include <ddk/system/power.h>
 
 oserr_t
 SystemPower(

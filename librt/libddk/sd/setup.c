@@ -24,8 +24,8 @@
  */
 
 #include <os/barrier.h>
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include "setup.h"
 #include <string.h>
 

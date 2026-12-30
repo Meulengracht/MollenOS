@@ -15,9 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <ddk/convert.h>
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/convert/device.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
@@ -28,10 +28,11 @@
 // gives the driver of the device 10 seconds of it.
 #define __UNREGISTER_TIMEOUT_MS 20000
 
-uuid_t
+oserr_t
 DeviceRegister(
-    _In_ Device_t*    device,
-    _In_ unsigned int flags)
+    _InOut_   Device_t*    device,
+    _In_      unsigned int flags,
+    _Out_Opt_ uuid_t*      deviceIdOut)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetDevice());
     struct sys_device        sysDevice;
@@ -39,10 +40,14 @@ DeviceRegister(
     uuid_t                   id;
     int                      status;
 
+    if (device == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
     oserr = to_sys_device(device, &sysDevice);
     if (oserr != OS_EOK) {
         ERROR("DeviceRegister: device description could not be converted: %u", oserr);
-        return UUID_INVALID;
+        return oserr;
     }
 
     // The description is copied into the message while it is sent, so it can
@@ -51,29 +56,32 @@ DeviceRegister(
     sys_device_destroy(&sysDevice);
     if (status != 0) {
         ERROR("DeviceRegister: send failed: %i", status);
-        return UUID_INVALID;
+        return OS_EPROTOCOL;
     }
 
     status = gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
     if (status != 0) {
         ERROR("DeviceRegister: wait failed: %i", status);
-        return UUID_INVALID;
+        return OS_EPROTOCOL;
     }
 
     status = sys_device_register_result(GetGrachtClient(), &msg.base, &oserr, &id);
     if (status != 0) {
         ERROR("DeviceRegister: decode failed: %i", status);
-        return UUID_INVALID;
+        return OS_EPROTOCOL;
     }
 
     if (oserr != OS_EOK) {
         WARNING("DeviceRegister: registration rejected: %u", oserr);
-        return UUID_INVALID;
+        return oserr;
     }
 
     // The id is only stored once the device service has confirmed the device.
     device->Id = id;
-    return id;
+    if (deviceIdOut != NULL) {
+        *deviceIdOut = id;
+    }
+    return OS_EOK;
 }
 
 oserr_t
@@ -125,8 +133,8 @@ DeviceUnregister(
     return oserr;
 }
 
-oserr_t
-DeviceIoctlEx(
+static oserr_t
+__DeviceBusConfigAccess(
     _In_    uuid_t       deviceId,
     _In_    int          direction,
     _In_    unsigned int offset,
@@ -146,24 +154,24 @@ DeviceIoctlEx(
 
     status = sys_device_ioctlex(GetGrachtClient(), &msg.base, deviceId, direction, offset, decoded, width);
     if (status != 0) {
-        WARNING("DeviceIoctlEx: device %u send failed: %i", deviceId, status);
+        WARNING("__DeviceBusConfigAccess: device %u send failed: %i", deviceId, status);
         return OS_EPROTOCOL;
     }
 
     status = gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
     if (status != 0) {
-        WARNING("DeviceIoctlEx: device %u wait failed: %i", deviceId, status);
+        WARNING("__DeviceBusConfigAccess: device %u wait failed: %i", deviceId, status);
         return OS_EPROTOCOL;
     }
 
     status = sys_device_ioctlex_result(GetGrachtClient(), &msg.base, &oserr, &decoded);
     if (status != 0) {
-        WARNING("DeviceIoctlEx: device %u decode failed: %i", deviceId, status);
+        WARNING("__DeviceBusConfigAccess: device %u decode failed: %i", deviceId, status);
         return OS_EPROTOCOL;
     }
 
     if (oserr != OS_EOK) {
-        WARNING("DeviceIoctlEx: device %u access rejected: %u", deviceId, oserr);
+        WARNING("__DeviceBusConfigAccess: device %u access rejected: %u", deviceId, oserr);
         return oserr;
     }
 
@@ -171,4 +179,46 @@ DeviceIoctlEx(
     // Every failure above returns before this point and leaves it unchanged.
     *value = decoded;
     return OS_EOK;
+}
+
+oserr_t
+DeviceBusReadConfig(
+    _In_  uuid_t       deviceId,
+    _In_  unsigned int offset,
+    _In_  size_t       width,
+    _Out_ size_t*      valueOut)
+{
+    size_t value = 0;
+
+    if (valueOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    oserr_t oserr = __DeviceBusConfigAccess(
+        deviceId,
+        DEVICEMANAGER_IOCTL_EXT_READ,
+        offset,
+        &value,
+        width
+    );
+    if (oserr == OS_EOK) {
+        *valueOut = value;
+    }
+    return oserr;
+}
+
+oserr_t
+DeviceBusWriteConfig(
+    _In_ uuid_t       deviceId,
+    _In_ unsigned int offset,
+    _In_ size_t       width,
+    _In_ size_t       value)
+{
+    return __DeviceBusConfigAccess(
+        deviceId,
+        DEVICEMANAGER_IOCTL_EXT_WRITE,
+        offset,
+        &value,
+        width
+    );
 }

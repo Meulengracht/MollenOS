@@ -4,7 +4,7 @@
  * only the service writes. It tells a reader the newest accepted request ID
  * of a session and the request ID up to which every job of it has ended,
  * which is what wait_jobs answers. See graphics/progress_record.h for the
- * rules and ddk/graphics/progress-record.h for the layout.
+ * rules and ddk/graphics/progress_record_layout.h for the layout.
  *
  * Lifetime of a record: None -> Live at the session's first import, Live ->
  * Ending when the closing session has no job left, Ending -> None once every

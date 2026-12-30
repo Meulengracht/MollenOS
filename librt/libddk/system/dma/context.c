@@ -17,8 +17,8 @@
 
 //#define __TRACE
 
-#include <ddk/utils.h>
-#include <ddk/service.h>
+#include <os/syslog.h>
+#include <ddk/service/service.h>
 #include <gracht/link/vali.h>
 #include <sys_device_service_client.h>
 #include <internal/_syscalls.h>

@@ -244,7 +244,7 @@ struct DisplayImageKey {
 /**
  * The state of the graphics session that a render source follows. The
  * values are those of enum GraphicsProgressState
- * (ddk/graphics/progress-record.h), so a module can copy the record's value.
+ * (ddk/graphics/progress_record_layout.h), so a module can copy the record's value.
  * Open: The session takes jobs.
  * Closed: The session closed after every one of its jobs ended.
  * Stopped: The graphics service stopped. Pending jobs may never end.

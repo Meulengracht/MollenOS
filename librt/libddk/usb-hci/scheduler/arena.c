@@ -18,7 +18,7 @@
 //#define __TRACE
 
 #include <assert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/mollenos.h>
 #include <string.h>
 #include <ddk/usb-hci/scheduler/scheduler.h>

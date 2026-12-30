@@ -27,7 +27,7 @@
  * list hands the adapter to any other job.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/types/storage.h>
 #include <stdio.h>
 #include <string.h>

@@ -23,8 +23,8 @@
 #include <debug.h>
 #include <interrupts/group.h>
 #include <interrupts/interrupts.h>
-#include <interrupts/bus_handler.h>
-#include <interrupts/controller.h>
+#include <interrupts/bus_handler_internal.h>
+#include <interrupts/controller_internal.h>
 #include <interrupts/core.h>
 #include <interrupts/resources.h>
 #include <mutex.h>

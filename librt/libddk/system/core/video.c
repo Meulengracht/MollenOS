@@ -18,12 +18,12 @@
  */
 
 #include <internal/_syscalls.h>
-#include <ddk/video.h>
+#include <ddk/system/video.h>
 #include <os/mollenos.h>
 
 oserr_t
 BootVideoQuery(
-    _In_ OSBootVideoDescriptor_t* descriptor)
+    _Out_ OSBootVideoDescriptor_t* descriptor)
 {
     size_t bytesQueried;
 

@@ -156,7 +156,7 @@
  * that the state does not expect (SDSlotIgnoreInput).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ddk/sd/disks.h>

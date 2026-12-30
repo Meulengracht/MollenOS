@@ -26,7 +26,7 @@
 #define __need_static_assert
 #include <os/barrier.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <os/types/device.h>
 #include <stddef.h>
@@ -58,12 +58,11 @@ __ReadPciConfig(
     _Out_ size_t*               valueOut)
 {
     *valueOut = 0;
-    return DeviceIoctlEx(
+    return DeviceBusReadConfig(
         transport->Device->Base.Id,
-        DEVICEMANAGER_IOCTL_EXT_READ,
         offset,
-        valueOut,
-        width
+        width,
+        valueOut
     );
 }
 

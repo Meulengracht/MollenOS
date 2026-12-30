@@ -21,7 +21,7 @@
 
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/cond.h>
 #include <stdalign.h>
 #include <stdlib.h>

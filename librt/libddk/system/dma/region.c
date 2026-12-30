@@ -19,7 +19,7 @@
  */
 
 #include <ddk/dma/region.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h>
 #include <assert.h>
 #include <limits.h>

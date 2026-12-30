@@ -20,7 +20,7 @@
 #define __ETHERNET_NETADAPTER_PRIVATE_H__
 
 #include <ddk/eth/netadapter.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ds/list.h>
 #include <os/shm.h>
 #include <os/handle.h>

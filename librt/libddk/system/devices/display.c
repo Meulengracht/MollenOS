@@ -17,7 +17,7 @@
  * Wrapper for OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE.
  */
 
-#include <ddk/devices/display.h>
+#include <ddk/devices/display_firmware.h>
 #include <os/device.h>
 
 oserr_t

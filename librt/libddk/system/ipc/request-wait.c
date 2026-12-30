@@ -18,8 +18,8 @@
  * ddk/request-wait.h.
  */
 
-#include <ddk/request-wait.h>
-#include <ddk/utils.h>
+#include <ddk/service/request_wait.h>
+#include <os/syslog.h>
 #include <gracht/client.h>
 #include <internal/_utils.h>
 #include <os/usched/job.h>

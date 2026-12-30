@@ -83,10 +83,10 @@
  * atomic queue fields. Everything else runs on the controller worker.
  */
 
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <gracht/server.h>
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <os/shm.h>
 #include <stdlib.h>
 

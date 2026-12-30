@@ -17,7 +17,7 @@
  */
 
 #include <ddk/eth/mdio.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 oserr_t
 MdioInitialize(

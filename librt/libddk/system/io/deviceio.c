@@ -23,7 +23,7 @@
 
 #include <internal/_syscalls.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <assert.h>
 
 #if defined(__i386__) || defined(__amd64__)
@@ -38,9 +38,9 @@ ASMDECL(void,     __writelong(uint16_t Port, uint32_t Value));
 
 oserr_t
 DeviceIoCreateMemory(
-    _In_ DeviceIo_t* ioSpace,
-    _In_ uintptr_t   physicalBase,
-    _In_ size_t      length)
+    _Out_ DeviceIo_t* ioSpace,
+    _In_  uintptr_t   physicalBase,
+    _In_  size_t      length)
 {
     assert(ioSpace != NULL);
     if (ioSpace == NULL) {
@@ -57,9 +57,9 @@ DeviceIoCreateMemory(
 
 oserr_t
 DeviceIoCreatePort(
-    _In_ DeviceIo_t* ioSpace,
-    _In_ uint16_t    port,
-    _In_ size_t      length)
+    _Out_ DeviceIo_t* ioSpace,
+    _In_  uint16_t    port,
+    _In_  size_t      length)
 {
     assert(ioSpace != NULL);
     if (ioSpace == NULL) {
@@ -69,23 +69,6 @@ DeviceIoCreatePort(
     ioSpace->Type               = DeviceIoPortBased;
     ioSpace->Access.Port.Base   = port;
     ioSpace->Access.Port.Length = length;
-    return Syscall_IoSpaceRegister(ioSpace);
-}
-
-oserr_t
-DeviceIoCreatePin(
-    _In_ DeviceIo_t* ioSpace,
-    _In_ uint16_t    port,
-    _In_ uint8_t     pin)
-{
-    assert(ioSpace != NULL);
-    if (ioSpace == NULL) {
-        return OS_EINVALPARAMS;
-    }
-
-    ioSpace->Type            = DeviceIoPinBased;
-    ioSpace->Access.Pin.Port = port;
-    ioSpace->Access.Pin.Pin  = pin;
     return Syscall_IoSpaceRegister(ioSpace);
 }
 

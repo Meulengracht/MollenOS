@@ -18,7 +18,7 @@
  * and the list of device segments, and both are released the same way.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/shm.h>
 #include <internal/_shm.h>
 #include <os/types/syscall.h>

@@ -18,7 +18,7 @@
  * them. See i2c-controller.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/usched/mutex.h>
 #include <os/usched/usched.h>

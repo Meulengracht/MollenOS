@@ -17,7 +17,7 @@
  * Decoder for the device tree description of an SD slot, following Linux's
  * mmc-controller binding. The input is the firmware description of the host's
  * own node, which the driver reads with DeviceFirmwareNodeRead
- * (ddk/devices/firmware-node.h). The output is a slot configuration that only this
+ * (ddk/devices/firmware_node.h). The output is a slot configuration that only this
  * module uses. Nothing here touches hardware.
  *
  * Properties read: "bus-width", "max-frequency", "non-removable",
@@ -34,7 +34,7 @@
 #ifndef __SD_FIRMWARE_H__
 #define __SD_FIRMWARE_H__
 
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <os/osdefs.h>
 
 enum SDFirmwareRole {

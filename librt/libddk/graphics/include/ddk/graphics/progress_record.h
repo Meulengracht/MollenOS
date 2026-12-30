@@ -12,7 +12,7 @@
  * The service makes one record for each session, just before the session's
  * first import (import_buffer). The record is one page of storage from the
  * storage callbacks. Its layout is GraphicsProgressRecord_t in
- * ddk/graphics/progress-record.h. Only the service writes it: AcceptedThrough
+ * ddk/graphics/progress_record_layout.h. Only the service writes it: AcceptedThrough
  * before it answers an accepted job, EndedThrough after each progress pass,
  * and State when the service stops or the session has closed. EndedThrough
  * tells exactly what wait_jobs would answer.

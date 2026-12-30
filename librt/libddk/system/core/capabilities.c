@@ -19,7 +19,7 @@
  */
 
 #include <internal/_syscalls.h>
-#include <ddk/capabilities.h>
+#include <ddk/system/capabilities.h>
 #include <os/osdefs.h>
 #include <string.h>
 

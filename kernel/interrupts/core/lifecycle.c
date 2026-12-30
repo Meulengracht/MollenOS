@@ -30,7 +30,7 @@
 #include <debug.h>
 #include <handles/global.h>
 #include <heap.h>
-#include <interrupts/controller.h>
+#include <interrupts/controller_internal.h>
 #include <interrupts/resources.h>
 #include <machine.h>
 #include <memoryspace.h>

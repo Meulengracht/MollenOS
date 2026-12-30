@@ -26,7 +26,7 @@
  */
 
 #include <ctt_pins_service_server.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include <ddk/platform/controller-module.h>
 

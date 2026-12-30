@@ -17,12 +17,12 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <ddk/devices/usb.h>
 #include <usb/usb.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <gracht/link/vali.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <internal/_utils.h>
 #include <signal.h>
@@ -151,7 +151,7 @@ UsbHubRegister(
 
     status = sys_usb_register_hub(
         GetGrachtClient(), &msg.base,
-        usbDevice->DeviceContext.hub_device_id,
+        usbDevice->DeviceContext.HubDeviceId,
         usbDevice->Base.Id,
         serverHandle,
         portCount,

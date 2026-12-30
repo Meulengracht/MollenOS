@@ -16,7 +16,7 @@
  */
 
 #include <ddk/interrupts/pci.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h>
 #include <os/device.h>
 #include <string.h>
@@ -215,7 +215,7 @@ DeviceInterruptAllocatePci(
         *countOut = 0;
     }
 
-    if (interrupt == NULL || !interrupt->IsPci) {
+    if (interrupt == NULL || interrupt->BusKind != DeviceInterruptBusPci) {
         return OS_EINVALPARAMS;
     }
     

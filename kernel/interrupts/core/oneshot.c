@@ -24,7 +24,7 @@
 //#define __TRACE
 
 #include <debug.h>
-#include <interrupts/controller.h>
+#include <interrupts/controller_internal.h>
 #include <arch/types.h>
 #include <interrupts/resources.h>
 #include <memoryspace.h>

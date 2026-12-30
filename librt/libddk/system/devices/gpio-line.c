@@ -14,11 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Wrappers for OSIOCTLREQUEST_GPIO_LINE. See ddk/devices/gpio-line.h.
+ * Wrappers for OSIOCTLREQUEST_GPIO_LINE. See ddk/devices/gpio_line.h.
  */
 
-#include <ddk/devices/gpio-line.h>
-#include <ddk/utils.h>
+#include <ddk/devices/gpio_line.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <string.h>
 

@@ -18,7 +18,7 @@
  */
 
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/spinlock.h>
 #include <os/time.h>
 

@@ -25,7 +25,7 @@
  * sequence after that call.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/sd/sequence.h>
 #include <string.h>
 

@@ -5,7 +5,7 @@
 #include <ddk/graphics/execution.h>
 #include <os/types/handle.h>
 
-// Declared in ddk/dma.h. Only device storage needs it.
+// Declared in ddk/dma/dma.h. Only device storage needs it.
 struct DMAContext;
 
 /**
@@ -51,7 +51,7 @@ GraphicsShmStorageOperations(void);
  * GraphicsShmStorageOperations returns: zeroed, rounded up to whole pages,
  * mapped into the service for its whole life and shareable only through a
  * grant token. Every callback of that table works on it. The kernel takes the
- * CPU cache policy from the context (DMACreateStorage in ddk/dma.h): on a
+ * CPU cache policy from the context (DMACreateStorage in ddk/dma/dma.h): on a
  * device that does not see the CPU cache, every CPU mapping of the storage,
  * the service's own and every client view, is uncached. Then the device
  * uses of a job do no cache work. Map the storage for the device with

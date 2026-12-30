@@ -18,7 +18,7 @@
 
 #include "phy-private.h"
 #include <ddk/eth/diagnostics.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // Broadcom Clause 22 register numbers.
 #define BCM_EXT_CONTROL  0x10

@@ -25,8 +25,8 @@
 
 #define __TRACE
 #include <ctt_storage_service_server.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <ddk/storage/convert.h>
+#include <os/syslog.h>
 #include <os/usched/mutex.h>
 #include <string.h>
 

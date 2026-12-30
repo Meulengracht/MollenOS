@@ -17,7 +17,6 @@
 //#define __TRACE
 
 #include <ioset.h>
-#include <ddk/convert.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/services/lookup.h>

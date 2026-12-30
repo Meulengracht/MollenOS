@@ -16,8 +16,8 @@
  *
  */
 
-#include <ddk/utils.h>
-#include <ddk/service-caller.h>
+#include <os/syslog.h>
+#include <ddk/service/caller.h>
 
 #include "netadapter-private.h"
 
