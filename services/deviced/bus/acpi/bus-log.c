@@ -713,6 +713,13 @@ AcpiBusLogDma(
             NOTICE("acpi: dma %s direct %s limit=0x%llx", path,
                   dma->CachePolicy == DmDmaCacheCoherent ? "coherent" : "non-coherent",
                   (unsigned long long)dma->AddressLimit);
+        } else if (dma->Route == AcpiBusDmaTranslated) {
+            if (dma->CachePolicy == DmDmaCacheNonCoherent) {
+                nonCoherent++;
+            }
+            NOTICE("acpi: dma %s translated %s limit=0x%llx", path,
+                  dma->CachePolicy == DmDmaCacheCoherent ? "coherent" : "non-coherent",
+                  (unsigned long long)dma->AddressLimit);
         } else if (dma->Status != OS_EOK) {
             NOTICE("acpi: dma %s none (%s, %u)", path, AcpiBusDmaRouteName(dma->Route), dma->Status);
         } else {

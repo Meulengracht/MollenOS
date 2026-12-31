@@ -210,8 +210,9 @@
  *   FFH specification describes. */
 #define ACPI_OSC_SB_FFH_OPREGION            0x00400000
 
-// Support bits Vali reports today. None of the features above are handled yet.
-#define ACPI_OSC_SB_SUPPORTED               0
+// Support bits Vali reports today. Battery charge limiting (bit 19) is
+// handled by the Control Method Battery driver (power.c).
+#define ACPI_OSC_SB_SUPPORTED               ACPI_OSC_SB_BATTERY_CHARGE_LIMITING
 
 // UUID of the platform-wide _OSC. Not const, as AcpiUtConvertStringToUuid takes a char*.
 static char g_platformOscUuid[] = "0811B06E-4A27-44F9-8D60-3CBBC22E7B48";

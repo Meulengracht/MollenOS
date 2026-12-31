@@ -18,6 +18,69 @@ enum shutdown_kind {
     REBOOT = 2
 }
 
+// Capacity and rate unit reported by a battery (_BIF / _BIX PowerUnit).
+enum battery_unit {
+    MWH = 0,
+    MAH = 1
+}
+
+// Battery chemistry category (_BIF / _BIX BatteryTechnology).
+enum battery_technology {
+    PRIMARY = 0,
+    SECONDARY = 1
+}
+
+// Whether a battery pack is currently seated in the bay (ACPI _STA bit 4).
+enum battery_presence {
+    ABSENT = 0,
+    PRESENT = 1
+}
+
+// Telemetry snapshot for one battery. id is assigned by powerd (never 0).
+// Callers leave id as 0 when reporting. Unknown numeric fields hold 0xFFFFFFFF.
+// state holds the ACPI _BST bitmask:
+//   0x01: discharging
+//   0x02: charging
+//   0x04: critical low
+//   0x08: charge limiting active
+struct battery_info {
+    uint32             id;
+    string             name;
+    battery_presence   presence;
+    battery_unit       unit;
+    battery_technology technology;
+    uint32             state;
+    uint32             percentage;
+    uint32             design_capacity;
+    uint32             last_full_capacity;
+    uint32             design_voltage_mv;
+    uint32             warning_capacity;
+    uint32             low_capacity;
+    uint32             cycle_count;
+    uint32             present_rate;
+    uint32             remaining_capacity;
+    uint32             present_voltage_mv;
+    string             model;
+    string             serial;
+    string             battery_type;
+    string             oem_info;
+}
+
+// External power state reported by an AC adapter (ACPI _PSR).
+enum ac_adapter_state {
+    OFFLINE = 0,
+    ONLINE = 1,
+    UNKNOWN = 2
+}
+
+// Telemetry snapshot for one AC adapter. id is assigned by powerd (never 0).
+// Callers leave id as 0 when reporting.
+struct ac_adapter_info {
+    uint32           id;
+    string           name;
+    ac_adapter_state state;
+}
+
 service power : message {
     // Shuts the system down. powerd asks filed to unmount every filesystem
     // (60 seconds), then deviced to stop every driver (120 seconds, with the
@@ -31,4 +94,44 @@ service power : message {
     //   Another error   the kernel refused the power call. The filesystems
     //                   are unmounted and the drivers stopped by then.
     func shutdown(shutdown_kind kind) : (oserr_t result) = 1;
+
+    // Returns the battery with the lowest id above after. Start with 0 and
+    // continue with the returned id until the result is OS_ENOENT.
+    // Results:
+    //   OS_EOK    info holds the battery snapshot.
+    //   OS_ENOENT no battery has a higher id.
+    func get_battery(uint32 after) : (oserr_t result, battery_info info) = 2;
+
+    // Returns the AC adapter with the lowest id above after. Start with 0 and
+    // continue with the returned id until the result is OS_ENOENT.
+    // Results:
+    //   OS_EOK    info holds the AC adapter snapshot.
+    //   OS_ENOENT no AC adapter has a higher id.
+    func get_ac_adapter(uint32 after) : (oserr_t result, ac_adapter_info info) = 3;
+
+    // Registers or updates a battery snapshot keyed by info.name. Requires
+    // CAPABILITY_FIRMWARE_ACCESS. On success powerd assigns a stable id and
+    // broadcasts battery_changed.
+    // Results:
+    //   OS_EOK          snapshot stored, id holds the assigned id.
+    //   OS_EPERMISSIONS caller lacks CAPABILITY_FIRMWARE_ACCESS.
+    //   OS_EINVALPARAMS missing/empty/overlong name or unknown enum value.
+    //   OS_EBUFFER      battery registry is full.
+    func report_battery(battery_info info) : (oserr_t result, uint32 id) = 4;
+
+    // Registers or updates an AC adapter snapshot keyed by info.name. Requires
+    // CAPABILITY_FIRMWARE_ACCESS. On success powerd assigns a stable id and
+    // broadcasts ac_adapter_changed.
+    // Results:
+    //   OS_EOK          snapshot stored, id holds the assigned id.
+    //   OS_EPERMISSIONS caller lacks CAPABILITY_FIRMWARE_ACCESS.
+    //   OS_EINVALPARAMS missing/empty/overlong name or unknown enum value.
+    //   OS_EBUFFER      AC adapter registry is full.
+    func report_ac_adapter(ac_adapter_info info) : (oserr_t result, uint32 id) = 5;
+
+    // Broadcast when a battery is added or updated.
+    event battery_changed : (battery_info info) = 6;
+
+    // Broadcast when an AC adapter is added or updated.
+    event ac_adapter_changed : (ac_adapter_info info) = 7;
 }

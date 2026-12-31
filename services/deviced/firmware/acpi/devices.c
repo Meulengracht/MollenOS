@@ -85,6 +85,10 @@ static const struct __IdRule g_idRules[] = {
     { "ACPI0010", AcpiNodeSkipped,       "processor container" },
     // deviced handles the Generic Event Device itself (stage B5).
     { "ACPI0013", AcpiNodeSkipped,       "GED" },
+    // deviced drives the Embedded Controller, batteries, and AC adapters.
+    { "PNP0C09",  AcpiNodeSkipped,       "embedded controller" },
+    { "PNP0C0A",  AcpiNodeSkipped,       "battery" },
+    { "ACPI0003", AcpiNodeSkipped,       "AC adapter" },
     // The Windows power engine plug-in. No Vali driver serves it.
     { "PNP0D80",  AcpiNodeSkipped,       "power engine plug-in" },
     // Timers and the interrupt controller of a PC, which the kernel drives.

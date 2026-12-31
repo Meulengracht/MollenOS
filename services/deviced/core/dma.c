@@ -301,15 +301,56 @@ __OtherMembersAreValid(
     return true;
 }
 
+// Tells whether a route carries no ACPI path.
+static bool
+__AcpiPathIsEmpty(
+    _In_ const DmDmaDescription_t* description)
+{
+    for (uint32_t i = 0; i < OSFIRMWAREDMA_PATH_LENGTH; i++) {
+        if (description->AcpiPath[i] != '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Tells whether a route carries a valid NUL-terminated absolute ACPI path
+// starting with '\\' and zeroed trailing bytes.
+static bool
+__AcpiPathIsValid(
+    _In_ const DmDmaDescription_t* description)
+{
+    uint32_t length = 0;
+
+    if (description->AcpiPath[0] != '\\') {
+        return false;
+    }
+
+    while (length < OSFIRMWAREDMA_PATH_LENGTH && description->AcpiPath[length] != '\0') {
+        length++;
+    }
+
+    if (length == 0 || length >= OSFIRMWAREDMA_PATH_LENGTH) {
+        return false;
+    }
+
+    for (uint32_t i = length + 1; i < OSFIRMWAREDMA_PATH_LENGTH; i++) {
+        if (description->AcpiPath[i] != '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Checks that a saved route holds what its kind needs before the kernel is
 // called. Every route needs a host. A direct route needs 1 to DMA_MAX_RANGES
 // ranges and a known cache policy. A translated route has no ranges, because
-// the kernel picks the device addresses. It must be coherent, because the
-// kernel builds every domain as coherent, and its requester ID must fit in
-// the 16 bits of a PCI requester ID. Only a translated route carries the
-// memory windows of its PCI root. Only a translated PCI route carries a PCI
-// path, and it must have one. Only a translated PCI route can have other
-// members in its function group.
+// the kernel picks the device addresses. It must be coherent for PCI, and its
+// requester ID must fit in the 16 bits of a PCI requester ID. Only a translated
+// route carries the memory windows of its PCI root. Only a translated PCI route
+// carries a PCI path, and it must have one. Only a translated PCI route can
+// have other members in its function group. Only a translated ACPI route
+// carries an ACPI path.
 static bool
 __DmaDescriptionIsValid(
     _In_ const DmDmaDescription_t* description)
@@ -324,6 +365,7 @@ __DmaDescriptionIsValid(
                 description->RootWindowCount == 0 &&
                 description->OtherMemberCount == 0 &&
                 __PciPathIsEmpty(description) &&
+                __AcpiPathIsEmpty(description) &&
                 (description->CachePolicy == DmDmaCacheCoherent ||
                  description->CachePolicy == DmDmaCacheNonCoherent);
 
@@ -336,6 +378,18 @@ __DmaDescriptionIsValid(
                     description->RequesterId != UINT32_MAX &&
                     description->OtherMemberCount == 0 &&
                     __PciPathIsEmpty(description) &&
+                    __AcpiPathIsEmpty(description) &&
+                    (description->CachePolicy == DmDmaCacheCoherent ||
+                     description->CachePolicy == DmDmaCacheNonCoherent);
+            }
+            if (description->RequesterKind == DmDmaRequesterAcpi) {
+                return description->Map.Count == 0 &&
+                    description->RootWindowCount == 0 &&
+                    description->Segment == 0 &&
+                    description->RequesterId == 0 &&
+                    description->OtherMemberCount == 0 &&
+                    __PciPathIsEmpty(description) &&
+                    __AcpiPathIsValid(description) &&
                     (description->CachePolicy == DmDmaCacheCoherent ||
                      description->CachePolicy == DmDmaCacheNonCoherent);
             }
@@ -347,6 +401,7 @@ __DmaDescriptionIsValid(
                 description->CachePolicy == DmDmaCacheCoherent &&
                 description->RequesterId <= DM_DMA_REQUESTER_ID_MAX &&
                 __PciPathIsValid(description) &&
+                __AcpiPathIsEmpty(description) &&
                 __OtherMembersAreValid(description);
 
         default:
@@ -479,8 +534,13 @@ __AddDomainMember(
 {
     OSDmaRequester_t* requester = &parameters->Requesters[parameters->RequesterCount++];
 
-    requester->Kind = description->RequesterKind == DmDmaRequesterDeviceTree ?
-                      DMA_REQUESTER_DEVICE_TREE : DMA_REQUESTER_PCI;
+    if (description->RequesterKind == DmDmaRequesterDeviceTree) {
+        requester->Kind = DMA_REQUESTER_DEVICE_TREE;
+    } else if (description->RequesterKind == DmDmaRequesterAcpi) {
+        requester->Kind = DMA_REQUESTER_ACPI;
+    } else {
+        requester->Kind = DMA_REQUESTER_PCI;
+    }
     requester->Segment = description->Segment;
     requester->Id = requesterId;
     requester->RootBus = description->RootBus;
@@ -515,6 +575,9 @@ __CreateDmaDomain(
     parameters.Version = DMA_ATTACHMENT_VERSION;
     parameters.Host = description->HostId;
     parameters.AddressLimit = description->AddressLimit;
+    if (description->RequesterKind == DmDmaRequesterAcpi) {
+        memcpy(parameters.AcpiPath, description->AcpiPath, sizeof(parameters.AcpiPath));
+    }
 
     // The other members are sorted already. This device goes in between them.
     for (; i < description->OtherMemberCount && others[i].RequesterId < description->RequesterId; i++) {
@@ -564,7 +627,10 @@ __DropTranslatedRoute(
     _InOut_ DmDmaAttachment_t* entry,
     _In_    oserr_t            status)
 {
-    if (entry->Description.OtherMemberCount == 0) {
+    if (entry->Description.RequesterKind == DmDmaRequesterAcpi) {
+        WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for ACPI device %s: %u",
+                entry->Device, entry->Description.AcpiPath, status);
+    } else if (entry->Description.OtherMemberCount == 0) {
         WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for segment %u requester 0x%04x: %u",
                 entry->Device, entry->Description.Segment, entry->Description.RequesterId, status);
     } else {

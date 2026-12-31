@@ -26,10 +26,9 @@
  *      On x86 a device without _CCA is coherent.
  *   5. FirmwareDmaQuery with the device's path. The kernel answers from the
  *      firmware tables (on AArch64 the IORT, and the state an MMU-500 that
- *      Vali does not start was left in, D20). No route, or a translated
- *      route: no DMA.
+ *      Vali does not start was left in, D20). No route: no DMA.
  *   6. _CCA must agree with the coherency of the tables (D11).
- * The answer is direct DMA up to the limit of the tables.
+ * The answer is direct or translated DMA up to the limit of the tables.
  */
 
 #include <bus/acpi/dma.h>
@@ -114,15 +113,11 @@ __QueryTables(
         return;
     }
 
-    if (route.Flags == ACPI_PCI_DMA_TRANSLATED) {
-        dma->Route = AcpiBusDmaTranslated;
-        return;
-    }
-
-    // A route must be exactly direct, with a limit, and say 0 or 1 for the
-    // coherency. Anything else means the kernel and deviced disagree about
+    // A route must be direct or translated, with a limit, and say 0 or 1 for
+    // the coherency. Anything else means the kernel and deviced disagree about
     // the layout, so no DMA is the only safe answer.
-    if (route.Flags != ACPI_PCI_DMA_DIRECT || route.AddressLimit == 0 || route.TableCoherent > 1) {
+    if ((route.Flags != ACPI_PCI_DMA_DIRECT && route.Flags != ACPI_PCI_DMA_TRANSLATED) ||
+        route.AddressLimit == 0 || route.TableCoherent > 1) {
         ERROR("acpi: FirmwareDmaQuery for %s answered flags 0x%x, limit 0x%llx, coherency %u, "
               "the device gets no DMA", node->Description.Path, route.Flags,
               (unsigned long long)route.AddressLimit, route.TableCoherent);
@@ -130,6 +125,8 @@ __QueryTables(
         return;
     }
 
+    dma->Route = route.Flags == ACPI_PCI_DMA_TRANSLATED ?
+                 AcpiBusDmaTranslated : AcpiBusDmaDirect;
     dma->AddressLimit = route.AddressLimit;
     *tableCoherentOut = route.TableCoherent;
 }
@@ -159,7 +156,7 @@ AcpiBusDmaResolve(
         __QueryTables(node, &dma, &tableCoherent);
     }
 
-    if (dma.Route != AcpiBusDmaDirect) {
+    if (dma.Route != AcpiBusDmaDirect && dma.Route != AcpiBusDmaTranslated) {
         *dmaOut = dma;
         return;
     }
@@ -187,9 +184,31 @@ oserr_t
 AcpiBusDmaDescribe(
     _In_  const struct AcpiBusDma* dma,
     _In_  uuid_t                   hostId,
+    _In_  const char*              path,
     _Out_ DmDmaDescription_t*      description)
 {
     DmDmaDescription_t result = { 0 };
+
+    if (dma->Route == AcpiBusDmaTranslated) {
+        size_t length;
+
+        if (path == NULL || path[0] != '\\') {
+            return OS_EINVALPARAMS;
+        }
+        length = strlen(path);
+        if (length == 0 || length >= sizeof(result.AcpiPath)) {
+            return OS_EINVALPARAMS;
+        }
+
+        result.HostId = hostId;
+        result.RouteKind = DmDmaRouteKindTranslated;
+        result.RequesterKind = DmDmaRequesterAcpi;
+        result.AddressLimit = dma->AddressLimit;
+        result.CachePolicy = dma->CachePolicy;
+        memcpy(result.AcpiPath, path, length + 1);
+        *description = result;
+        return OS_EOK;
+    }
 
     if (dma->Route != AcpiBusDmaDirect) {
         return OS_ENOTSUPPORTED;

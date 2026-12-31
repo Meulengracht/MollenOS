@@ -8,6 +8,7 @@ add_service_target(powerd ""
     ${ADDITONAL_SOURCES}
     main.c
     shutdown.c
+    supply.c
 )
 target_include_directories(powerd PRIVATE
     ${CMAKE_BINARY_DIR}/protocols

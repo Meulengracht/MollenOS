@@ -23,6 +23,7 @@
 
 #include <os/osdefs.h>
 #include <os/types/dma_attachment.h>
+#include <os/types/firmware.h>
 #include <os/types/pci_window.h>
 
 #include <fdt/dma.h>
@@ -77,7 +78,9 @@ enum DmDmaRequesterKind {
     // PCI requester identified by Segment and BDF RequesterId.
     DmDmaRequesterPci,
     // Device Tree platform requester identified by its node phandle (Segment 0).
-    DmDmaRequesterDeviceTree
+    DmDmaRequesterDeviceTree,
+    // ACPI named component identified by its normalized AcpiPath.
+    DmDmaRequesterAcpi
 };
 
 /**
@@ -105,7 +108,9 @@ typedef struct DmDmaMember {
  * windows of its PCI root into RootWindows. A translated Device Tree route
  * has no ranges or root windows, sets RequesterKind to
  * DmDmaRequesterDeviceTree, leaves Segment at 0, and places the node phandle
- * in RequesterId.
+ * in RequesterId. A translated ACPI route has no ranges or root windows, sets
+ * RequesterKind to DmDmaRequesterAcpi, leaves Segment and RequesterId at 0,
+ * and stores the normalized ACPI path in AcpiPath.
  *
  * RootBus, PathLength and Path hold the path of a translated PCI route, in
  * the form of OSDmaRequester_t. RootBus is the bus directly below the PCI
@@ -135,6 +140,7 @@ typedef struct DmDmaDescription {
     uint8_t                 RootBus;
     uint8_t                 PathLength;
     uint8_t                 Path[DMA_PCI_PATH_MAX];
+    char                    AcpiPath[OSFIRMWAREDMA_PATH_LENGTH];
     uint64_t                AddressLimit;
     enum DmDmaCachePolicy   CachePolicy;
     DmDmaMap_t              Map;

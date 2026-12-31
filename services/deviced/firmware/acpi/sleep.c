@@ -19,6 +19,7 @@
 
 #include <ddk/firmware/firmware.h>
 #include <firmware/acpi/acpica.h>
+#include <firmware/acpi/ec.h>
 #include <firmware/acpi/events.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/sleep.h>
@@ -132,6 +133,7 @@ AcpiSleepPowerOffPrepare(void)
     // (acpi_os_wait_events_complete), and leaves the fixed events as they
     // are. The kernel disables interrupts before its last write either way.
     AcpiOsWaitEventsComplete();
+    AcpiEcStop();
 
     status = AcpiDisableAllGpes();
     if (ACPI_FAILURE(status)) {

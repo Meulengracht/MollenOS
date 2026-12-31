@@ -466,7 +466,7 @@ __AcpiDescribeDma(
 {
     const struct AcpiBusDevice* device = context;
 
-    return AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, description);
+    return AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, device->Node->Description.Path, description);
 }
 
 // PrepareDma: the same description. The device manager has already checked
@@ -482,7 +482,7 @@ __AcpiPrepareDma(
     const struct AcpiBusDevice* device = context;
     oserr_t                     status;
 
-    status = AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, description);
+    status = AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, device->Node->Description.Path, description);
     if (status != OS_EOK) {
         WARNING("acpi: %s has no DMA (%s), DMA for process %u is refused", device->Node->Description.Path,
                 AcpiBusDmaRouteName(device->Dma.Route), principal);

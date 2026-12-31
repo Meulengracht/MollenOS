@@ -18,6 +18,11 @@ jobs:
       run: |
         python3 tools/generate_syscalls.py --check
         python3 -m unittest discover -s tools/tests -p 'test_generate_syscalls.py'
+    - name: Check aarch64 module layout
+      run: |
+        python3 tools/check_arch_layout.py --check
+        python3 testing/arm64_modules.py check
+        python3 testing/arch_layout_test.py --mutation-check
     - name: Configure CMake
       run: cmake -B ${{github.workspace}}/build -DVALI_ARCH=amd64 -D__BUILD_UNIT_TESTS=ON
     - name: Build

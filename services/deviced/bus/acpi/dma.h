@@ -21,9 +21,10 @@
  *
  * The answer combines what AML says (_CCA and _DMA, read by the walk in
  * firmware/acpi/devices.c) with what the kernel says from the firmware
- * tables (FirmwareDmaQuery with the device's path). The only route built is
- * direct DMA: one range from address 0 up to the limit of the tables, with
- * the cache policy of _CCA. Translated DMA for ACPI devices is not built.
+ * tables (FirmwareDmaQuery with the device's path). Supported routes are
+ * direct DMA (one range from address 0 up to the limit of the tables) and
+ * translated DMA through an IOMMU unit started by the kernel, both with the
+ * cache policy of _CCA.
  *
  * Only built in builds with ACPI support.
  */
@@ -64,8 +65,7 @@ enum AcpiBusDmaRoute {
     // The firmware tables give no usable route. Status holds the kernel's
     // reason, and the kernel logged the details.
     AcpiBusDmaRefused,
-    // The tables say the DMA passes an IOMMU that translates. Not built for
-    // ACPI devices.
+    // The tables say the DMA passes an IOMMU unit that the kernel starts.
     AcpiBusDmaTranslated,
     // The kernel answered flags or a limit that make no sense.
     AcpiBusDmaBadAnswer,
@@ -78,8 +78,9 @@ enum AcpiBusDmaRoute {
 
 /**
  * @brief The DMA answer of one device. AddressLimit (inclusive) and
- * CachePolicy are only set for AcpiBusDmaDirect. Status is the error of the
- * kernel for AcpiBusDmaQueryFailed and AcpiBusDmaRefused, OS_EOK otherwise.
+ * CachePolicy are set for AcpiBusDmaDirect and AcpiBusDmaTranslated. Status is
+ * the error of the kernel for AcpiBusDmaQueryFailed and AcpiBusDmaRefused,
+ * OS_EOK otherwise.
  */
 struct AcpiBusDma {
     enum AcpiBusDmaRoute  Route;
@@ -114,18 +115,25 @@ AcpiBusDmaRouteName(
 
 /**
  * @brief Builds the DMA description the device manager registers for a
- * direct route: one range from 0 to the limit, the cache policy, and the
- * device itself as the DMA host.
+ * direct or translated route.
+ *
+ * For AcpiBusDmaDirect, sets one identity range from 0 to AddressLimit, the
+ * cache policy, and hostId. For AcpiBusDmaTranslated, sets
+ * DmDmaRouteKindTranslated with DmDmaRequesterAcpi and copies path into
+ * AcpiPath.
  *
  * @param dma         The answer of AcpiBusDmaResolve.
  * @param hostId      The device ID of the DMA host, which is the device itself.
+ * @param path        Normalized absolute ACPI path of the device.
  * @param description Receives the description on success.
- * @return OS_EOK, or OS_ENOTSUPPORTED when the route is not direct.
+ * @return OS_EOK, OS_EINVALPARAMS for invalid translated path, or
+ *         OS_ENOTSUPPORTED when the route is neither direct nor translated.
  */
 __EXTERN oserr_t
 AcpiBusDmaDescribe(
     _In_  const struct AcpiBusDma* dma,
     _In_  uuid_t                   hostId,
+    _In_  const char*              path,
     _Out_ DmDmaDescription_t*      description);
 
 #endif //!__DEVICED_BUS_ACPI_DMA_H__

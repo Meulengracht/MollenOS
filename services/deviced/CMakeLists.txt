@@ -16,6 +16,7 @@ add_subdirectory(firmware)
 
 set (ADDITONAL_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/sys_device_service_server.c
+    ${CMAKE_BINARY_DIR}/protocols/sys_power_service_client.c
     ${CMAKE_BINARY_DIR}/protocols/sys_process_service_client.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_driver_service_client.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_gpio_service_client.c
@@ -45,5 +46,5 @@ endif ()
 if (VALI_BUILD_FEATURE_ACPI)
     target_link_libraries(deviced PRIVATE deviced-acpi deviced-acpi-bus libacpi-user)
 endif ()
-add_dependencies(deviced service_servers contract_clients)
+add_dependencies(deviced service_servers service_clients contract_clients)
 deploy_file_to_initrd(deviced "services" deviced.yaml)

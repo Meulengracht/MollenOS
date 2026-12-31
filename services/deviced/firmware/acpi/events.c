@@ -25,6 +25,7 @@
  */
 
 #include <firmware/acpi/events.h>
+#include <firmware/acpi/power.h>
 #include <os/syslog.h>
 
 /**
@@ -61,6 +62,9 @@ __NotifyHandler(
     ACPI_STATUS status;
 
     _CRT_UNUSED(context);
+    if (AcpiPowerHandleNotify(device, notifyType)) {
+        return;
+    }
     status = AcpiGetName(device, ACPI_FULL_PATHNAME, &path);
     if (ACPI_FAILURE(status)) {
         DEBUG("acpi: notify 0x%x for a device without a path (%s), not handled yet", notifyType,

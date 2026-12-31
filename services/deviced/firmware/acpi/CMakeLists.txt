@@ -3,6 +3,7 @@
 # table manager, and namespace.c loads the namespace on the AML thread.
 add_library(deviced-acpi STATIC
     devices.c
+    ec.c
     evaluate.c
     events.c
     namespace.c
@@ -12,6 +13,8 @@ add_library(deviced-acpi STATIC
     pci-motherboard.c
     pci-roots.c
     pci-routing.c
+    power.c
+    power-ipc.c
     resources.c
     sci.c
     sci-event.c
@@ -20,8 +23,15 @@ add_library(deviced-acpi STATIC
     tables.c
 )
 
+target_include_directories(deviced-acpi PRIVATE
+    ${CMAKE_BINARY_DIR}/protocols
+)
+
+add_dependencies(deviced-acpi service_clients)
+
 target_link_libraries(deviced-acpi PRIVATE
     deviced-headers
+    gracht
     libacpi-user
     ddk-system
     libos-api

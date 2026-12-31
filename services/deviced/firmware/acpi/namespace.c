@@ -36,10 +36,12 @@
 
 #include <firmware/acpi/acpica.h>
 #include <firmware/acpi/devices.h>
+#include <firmware/acpi/ec.h>
 #include <firmware/acpi/evaluate.h>
 #include <firmware/acpi/events.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/pci.h>
+#include <firmware/acpi/power.h>
 #include <firmware/acpi/sci.h>
 #include <firmware/acpi/sleep.h>
 #include <firmware/acpi/tables.h>
@@ -430,11 +432,17 @@ __LoadNamespace(
         WARNING("acpi: notifications and events are not logged: %s", AcpiFormatException(status));
     }
 
+    // Install any ECDT-described EmbeddedControl handler before _INI runs.
+    AcpiEcInitializeEarly();
+
     status = AcpiInitializeObjects(ACPI_FULL_INITIALIZATION);
     if (ACPI_FAILURE(status)) {
         ERROR("acpi: AcpiInitializeObjects failed: %s", AcpiFormatException(status));
         return OS_ENOTSUPPORTED;
     }
+
+    // Bind PNP0C09 Embedded Controllers and reconcile with any ECDT entry.
+    AcpiEcBindDevices();
 
     // _PRT answers for the interrupt controller that \_PIC names, so \_PIC
     // runs before any _PRT is read. It does nothing outside x86.
@@ -452,7 +460,10 @@ __LoadNamespace(
 
     if (!AcpiGbl_ReducedHardware && sciStatus == OS_EOK) {
         AcpiEventsEnable();
+        AcpiEcEnableGpes();
     }
+
+    AcpiPowerInitialize();
 
     __LogSummary();
 
