@@ -33,16 +33,26 @@ SMMU500SlotSetFault(
     _In_ SMMU500Unit_t* unit,
     _In_ uint32_t       slot)
 {
-    oserr_t status;
+    uint32_t s2crMask;
+    uint32_t smrMask;
+    oserr_t  status;
 
-    // Switch S2CR to fault mode and verify it before clearing SMR. Clearing
-    // SMR first could let an active stream match a later slot or hit a stale
-    // policy before routing closes.
+    if (unit->StreamIdFormat == SMMU500StreamIdExtended) {
+        s2crMask = SMMU500_S2CR_EXID_FAULT_FIELDS;
+        smrMask = SMMU500_SMR_EXID_FIELDS;
+    } else {
+        s2crMask = SMMU500_S2CR_FAULT_FIELDS;
+        smrMask = SMMU500_SMR_FIELDS;
+    }
+
+    // Switch S2CR to fault mode (and clear EXIDVALID in extended mode) before
+    // clearing SMR, so an active stream cannot match a later slot or stale
+    // route while closing.
     status = SMMU500WriteChecked(
         unit,
         SMMU500_S2CR(slot),
         SMMU500_S2CR_FAULT,
-        SMMU500_S2CR_FAULT_FIELDS
+        s2crMask
     );
     if (status != OS_EOK) {
         return status;
@@ -51,84 +61,130 @@ SMMU500SlotSetFault(
         unit,
         SMMU500_SMR(slot),
         0,
-        SMMU500_SMR_FIELDS
+        smrMask
     );
 }
 
-// Validate every requested Stream ID before reserving any slot: reject bits
-// outside the hardware SIDMask, duplicates in the input list, and SIDs already
-// reserved by another address space on this unit.
-static oserr_t
-__ValidateHardwareIDs(
-    _In_ SMMU500Unit_t*  unit,
-    _In_ const uint32_t* hardwareIDs,
-    _In_ uint32_t        hardwareIDCount)
+// Checks whether a firmware stream slot matches sid using the slot's saved ID
+// and ignored-bits mask.
+static bool
+__FirmwareSlotMatches(
+    _In_ const SMMU500Unit_t*       unit,
+    _In_ const SMMU500StreamSlot_t* slot,
+    _In_ uint32_t                   sid)
 {
-    uint32_t index;
-    uint32_t previous;
-    uint32_t slot;
+    return ((sid ^ slot->FirmwareSID) & ~slot->FirmwareMask & unit->SIDMask) == 0;
+}
 
-    for (index = 0; index < hardwareIDCount; index++) {
-        if ((hardwareIDs[index] & ~unit->SIDMask) != 0) {
-            WARNING("__ValidateHardwareIDs: SID %x exceeds the SID mask %x at %llx",
-                    hardwareIDs[index], unit->SIDMask, unit->Description.RegisterBase);
+// Validate every requested Stream ID and resolve the target slot index for
+// each ID without modifying any slot state. Rejects bits outside SIDMask,
+// duplicates, SIDs already reserved by Vali, masked firmware slots, and
+// active firmware-translating slots. An exact match on an untranslated
+// firmware slot is reused in place to avoid SMCF stream match conflicts.
+static oserr_t
+__PlanHardwareIDs(
+    _In_  SMMU500Unit_t*  unit,
+    _In_  const uint32_t* hardwareIDs,
+    _In_  uint32_t        hardwareIDCount,
+    _Out_ uint32_t*       plannedSlots)
+{
+    uint32_t freeCursor = 0;
+
+    for (uint32_t index = 0; index < hardwareIDCount; index++) {
+        uint32_t sid = hardwareIDs[index];
+        uint32_t matchedFirmware = UINT32_MAX;
+        uint32_t firmwareMatches = 0;
+
+        if ((sid & ~unit->SIDMask) != 0) {
+            WARNING("__PlanHardwareIDs: SID %x exceeds the SID mask %x at %llx",
+                    sid, unit->SIDMask, unit->Description.RegisterBase);
             return OS_ENOTSUPPORTED;
         }
 
-        for (previous = 0; previous < index; previous++) {
-            if (hardwareIDs[previous] == hardwareIDs[index]) {
-                WARNING("__ValidateHardwareIDs: SID %x is listed twice", hardwareIDs[index]);
+        for (uint32_t previous = 0; previous < index; previous++) {
+            if (hardwareIDs[previous] == sid) {
+                WARNING("__PlanHardwareIDs: SID %x is listed twice", sid);
                 return OS_EINVALPARAMS;
             }
         }
 
-        for (slot = 0; slot < unit->SlotCount; slot++) {
-            if (unit->Slots[slot].Reserved && unit->Slots[slot].SID == hardwareIDs[index]) {
-                WARNING("__ValidateHardwareIDs: SID %x is already reserved at %llx, slot %u",
-                        hardwareIDs[index], unit->Description.RegisterBase, slot);
+        for (uint32_t slot = 0; slot < unit->SlotCount; slot++) {
+            const SMMU500StreamSlot_t* record = &unit->Slots[slot];
+
+            if ((record->State == SMMU500SlotAllocated || record->State == SMMU500SlotFirmwareManaged) &&
+                record->SID == sid) {
+                WARNING("__PlanHardwareIDs: SID %x is already reserved at %llx, slot %u",
+                        sid, unit->Description.RegisterBase, slot);
                 return OS_EEXISTS;
             }
+
+            if (record->State == SMMU500SlotFirmware && __FirmwareSlotMatches(unit, record, sid)) {
+                matchedFirmware = slot;
+                firmwareMatches++;
+            }
         }
+
+        if (firmwareMatches > 1U) {
+            WARNING("__PlanHardwareIDs: SID %x matches %u firmware slots at %llx",
+                    sid, firmwareMatches, unit->Description.RegisterBase);
+            return OS_ENOTSUPPORTED;
+        }
+
+        if (firmwareMatches == 1U) {
+            const SMMU500StreamSlot_t* record = &unit->Slots[matchedFirmware];
+
+            if (record->FirmwareMask != 0) {
+                WARNING("__PlanHardwareIDs: SID %x shares masked firmware slot %u (mask %x) at %llx",
+                        sid, matchedFirmware, record->FirmwareMask, unit->Description.RegisterBase);
+                return OS_ENOTSUPPORTED;
+            }
+            if (record->FirmwareKind == SMMU500FirmwareSlotTranslating) {
+                WARNING("__PlanHardwareIDs: SID %x is actively translated by firmware in slot %u at %llx",
+                        sid, matchedFirmware, unit->Description.RegisterBase);
+                return OS_EBUSY;
+            }
+            plannedSlots[index] = matchedFirmware;
+            continue;
+        }
+
+        while (freeCursor < unit->SlotCount) {
+            if (unit->Slots[freeCursor].State == SMMU500SlotFree) {
+                break;
+            }
+            freeCursor++;
+        }
+        if (freeCursor >= unit->SlotCount) {
+            WARNING("__PlanHardwareIDs: %u SIDs need more than the free stream slots at %llx",
+                    hardwareIDCount, unit->Description.RegisterBase);
+            return OS_ENOTSUPPORTED;
+        }
+        plannedSlots[index] = freeCursor++;
     }
     return OS_EOK;
 }
 
-// Count unreserved hardware stream slots on this controller.
-static uint32_t
-__CountFreeSlots(
-    _In_ SMMU500Unit_t* unit)
-{
-    uint32_t freeSlots = 0;
-    uint32_t slot;
-
-    for (slot = 0; slot < unit->SlotCount; slot++) {
-        if (!unit->Slots[slot].Reserved) {
-            freeSlots++;
-        }
-    }
-    return freeSlots;
-}
-
-// Assign each SID the lowest free stream slot. The caller already checked that
-// enough free slots exist, so this always succeeds.
+// Reserve every planned slot in software. Free slots become Allocated, and
+// exact untranslated firmware slots become FirmwareManaged.
 static void
-__ReserveSlots(
+__ReservePlannedSlots(
     _In_ SMMU500Unit_t*       unit,
     _In_ SMMU500Connection_t* connection,
-    _In_ const uint32_t*      hardwareIDs)
+    _In_ const uint32_t*      hardwareIDs,
+    _In_ const uint32_t*      plannedSlots)
 {
-    uint32_t slot = 0;
-
     for (uint32_t index = 0; index < connection->RouteCount; index++) {
-        while (unit->Slots[slot].Reserved) {
-            slot++;
-        }
+        uint32_t             slot = plannedSlots[index];
+        SMMU500StreamSlot_t* record = &unit->Slots[slot];
 
-        unit->Slots[slot].Reserved = true;
-        unit->Slots[slot].SID = hardwareIDs[index];
+        if (record->State == SMMU500SlotFirmware) {
+            record->State = SMMU500SlotFirmwareManaged;
+        } else {
+            record->State = SMMU500SlotAllocated;
+        }
+        record->SID = hardwareIDs[index];
 
         connection->Routes[index].SID = hardwareIDs[index];
-        connection->Routes[index].Slot = slot++;
+        connection->Routes[index].Slot = slot;
     }
 }
 
@@ -142,6 +198,7 @@ SMMU500HardwareIDsPrepare(
     SMMU500Space_t*      space = spaceContext;
     SMMU500Unit_t*       unit = space->Unit;
     SMMU500Connection_t* connection;
+    uint32_t             plannedSlots[SMMU500_MAX_RESOURCES];
     size_t               size;
     oserr_t              status;
 
@@ -163,15 +220,9 @@ SMMU500HardwareIDsPrepare(
         return OS_EBUSY;
     }
 
-    status = __ValidateHardwareIDs(unit, hardwareIDs, hardwareIDCount);
+    status = __PlanHardwareIDs(unit, hardwareIDs, hardwareIDCount, plannedSlots);
     if (status != OS_EOK) {
         return status;
-    }
-
-    if (__CountFreeSlots(unit) < hardwareIDCount) {
-        WARNING("SMMU500HardwareIDsPrepare: %u SIDs need more than the free stream slots at %llx",
-                hardwareIDCount, unit->Description.RegisterBase);
-        return OS_ENOTSUPPORTED;
     }
 
     // Allocate the connection record before marking slots reserved so an out-of-
@@ -187,7 +238,7 @@ SMMU500HardwareIDsPrepare(
     memset(connection, 0, size);
     connection->Space = space;
     connection->RouteCount = hardwareIDCount;
-    __ReserveSlots(unit, connection, hardwareIDs);
+    __ReservePlannedSlots(unit, connection, hardwareIDs, plannedSlots);
 
     space->Connection = connection;
     *connectionOut = connection;
@@ -206,6 +257,10 @@ __ConnectRoutes(
     SMMU500Unit_t* unit = space->Unit;
     uint32_t       slot;
     uint32_t       sid;
+    uint32_t       smrValue;
+    uint32_t       smrMask;
+    uint32_t       s2crValue;
+    uint32_t       s2crMask;
     oserr_t        status;
 
     while (connection->NextRoute < connection->RouteCount) {
@@ -218,15 +273,36 @@ __ConnectRoutes(
 
         slot = connection->Routes[connection->NextRoute].Slot;
         sid = connection->Routes[connection->NextRoute].SID;
-        
-        // S2CR already holds the fault policy from startup or an earlier
-        // disconnect. Write the exact SID match into SMR first, then switch
-        // S2CR to the already-enabled context bank.
+
+        // When taking over an untranslated firmware slot, transition it to
+        // fault mode first so the old firmware entry is cleanly replaced.
+        if (unit->Slots[slot].State == SMMU500SlotFirmwareManaged) {
+            status = SMMU500SlotSetFault(unit, slot);
+            if (status != OS_EOK) {
+                return status;
+            }
+        }
+
+        if (unit->StreamIdFormat == SMMU500StreamIdExtended) {
+            smrValue = sid & SMMU500_SMR_EXID_ID_MASK;
+            smrMask = SMMU500_SMR_EXID_FIELDS;
+            s2crValue = space->Bank | SMMU500_S2CR_EXIDVALID;
+            s2crMask = SMMU500_S2CR_EXID_FIELDS;
+        } else {
+            smrValue = SMMU500_SMR_VALID | sid;
+            smrMask = SMMU500_SMR_FIELDS;
+            s2crValue = space->Bank;
+            s2crMask = SMMU500_S2CR_FIELDS;
+        }
+
+        // S2CR already holds the fault policy from startup, an earlier
+        // disconnect, or the takeover step above. Write the exact SID match
+        // into SMR first, then switch S2CR to the already-enabled context bank.
         status = SMMU500WriteChecked(
             unit,
             SMMU500_SMR(slot),
-            SMMU500_SMR_VALID | sid,
-            SMMU500_SMR_FIELDS
+            smrValue,
+            smrMask
         );
         if (status != OS_EOK) {
             return status;
@@ -235,8 +311,8 @@ __ConnectRoutes(
         status = SMMU500WriteChecked(
             unit,
             SMMU500_S2CR(slot),
-            space->Bank,
-            SMMU500_S2CR_FIELDS
+            s2crValue,
+            s2crMask
         );
         if (status != OS_EOK) {
             return status;
@@ -428,8 +504,11 @@ __ReservationsIntact(
     _In_ SMMU500Connection_t* connection)
 {
     for (uint32_t index = 0; index < connection->RouteCount; index++) {
-        uint32_t slot = connection->Routes[index].Slot;
-        if (!unit->Slots[slot].Reserved || unit->Slots[slot].SID != connection->Routes[index].SID) {
+        uint32_t                   slot = connection->Routes[index].Slot;
+        const SMMU500StreamSlot_t* record = &unit->Slots[slot];
+
+        if ((record->State != SMMU500SlotAllocated && record->State != SMMU500SlotFirmwareManaged) ||
+            record->SID != connection->Routes[index].SID) {
             ERROR("__ReservationsIntact: corrupt stream reservation at %llx, slot %u",
                   unit->Description.RegisterBase, slot);
             return false;

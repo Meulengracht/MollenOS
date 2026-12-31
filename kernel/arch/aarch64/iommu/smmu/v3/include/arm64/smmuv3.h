@@ -30,6 +30,13 @@
 DECL_STRUCT(SMMUv3Unit);
 
 /**
+ * Called from interrupt context when an SMMUv3 event queue or global error
+ * interrupt fires so the fault worker thread drains the unit.
+ */
+typedef void (*SMMUv3FaultNotifyFn)(
+    _In_ void* context);
+
+/**
  * @brief Probes an SMMUv3 controller and allocates its software wrapper.
  *
  * Maps the 128 KiB MMIO register window and reads the hardware ID registers to
@@ -76,6 +83,35 @@ SMMUv3UnitCreate(
  */
 KERNELABI oserr_t KERNELAPI
 SMMUv3UnitStart(
+    _In_ SMMUv3Unit_t* unit);
+
+/**
+ * @brief Configures the callback invoked when an SMMUv3 fault interrupt fires.
+ *
+ * Call after SMMUv3UnitCreate and before SMMUv3UnitStart. The callback runs in
+ * interrupt context with no unit lock held and must not sleep or allocate.
+ *
+ * @param unit    Probed unit returned by SMMUv3UnitCreate.
+ * @param notify  Callback to invoke, or NULL to leave the unit polled.
+ * @param context Context pointer passed unchanged to notify.
+ * @return OS_EOK on success, OS_EINVALPARAMS if unit is NULL, or OS_EBUSY if
+ *         the unit has already started or begun closing.
+ */
+KERNELABI oserr_t KERNELAPI
+SMMUv3UnitConfigureInterrupts(
+    _In_     SMMUv3Unit_t*       unit,
+    _In_Opt_ SMMUv3FaultNotifyFn notify,
+    _In_Opt_ void*               context);
+
+/**
+ * @brief Tells whether both EventQ and GError interrupts are enabled.
+ *
+ * @param unit SMMUv3 unit handle, or NULL.
+ * @return true when both event queue and global error interrupts are
+ *         registered and enabled, false otherwise (worker should poll).
+ */
+KERNELABI bool KERNELABI
+SMMUv3UnitUsesInterrupts(
     _In_ SMMUv3Unit_t* unit);
 
 /**

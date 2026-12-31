@@ -269,23 +269,6 @@ __ReadContextFault(
     snapshot->Write = (snapshot->Syndrome & SMMU500_FSYNR0_WRITE) != 0;
 }
 
-// Log a global fault that fails the unit, then fail it. The log line carries
-// the raw registers so the cause can be found. GFSYNR2 is implementation
-// defined and is read only for this line.
-static void
-__FailForGlobalFault(
-    _In_ SMMU500Unit_t*                  unit,
-    _In_ const __SMMU500FaultSnapshot_t* snapshot,
-    _In_ const char*                     reason)
-{
-    uint32_t extra = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR2);
-
-    ERROR("__FailForGlobalFault: %s at %llx, SID %u, GFSR %x, GFAR %llx, GFSYNR0 %x, GFSYNR2 %x",
-          reason, unit->Description.RegisterBase, snapshot->StreamID, snapshot->Status,
-          snapshot->Address, snapshot->Syndrome, extra);
-    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
-}
-
 // Log a context bank fault that fails the unit, then fail it. The log line
 // names the bank and carries the raw registers so the cause can be found.
 static void
@@ -343,11 +326,468 @@ __ClearStatus(
     __SMMU500Barrier();
 }
 
+// Clear MMIO fault interrupt bits in sCR0 while keeping every other control
+// bit untouched. Call with FaultLock held (or when no ISR can race).
+void
+SMMU500FaultDisableGlobalInterrupts(
+    _In_ SMMU500Unit_t* unit)
+{
+    uint32_t control;
+
+    if (unit->GlobalIrqBits == 0) {
+        return;
+    }
+
+    control = __SMMU500Read32(unit->Base.Registers, SMMU500_CR0);
+    __SMMU500Write32(unit->Base.Registers, SMMU500_CR0, control & ~unit->GlobalIrqBits);
+    __SMMU500Barrier();
+    unit->GlobalIrqBits = 0;
+}
+
+// Convert a captured snapshot into the local fault snapshot struct used by
+// classification and reporting helpers.
+static void
+__SnapshotFromCaptured(
+    _In_  const SMMU500CapturedFault_t* captured,
+    _Out_ __SMMU500FaultSnapshot_t*     snapshot)
+{
+    snapshot->Status = captured->Status;
+    snapshot->Syndrome = captured->Syndrome;
+    snapshot->StreamID = captured->StreamID;
+    snapshot->Address = captured->Address;
+    snapshot->Write = captured->Write;
+}
+
+// Append a fault snapshot captured in interrupt context to the unit's ring.
+// Hold FaultLock. Sets PendingOverflow if the ring is already full.
+static void
+__EnqueueCapturedFaultLocked(
+    _In_ SMMU500Unit_t*                 unit,
+    _In_ const SMMU500CapturedFault_t*  captured)
+{
+    uint32_t tail;
+
+    if (unit->PendingCount >= SMMU500_PENDING_FAULT_CAPACITY) {
+        unit->PendingOverflow = true;
+        return;
+    }
+
+    tail = (unit->PendingHead + unit->PendingCount) % SMMU500_PENDING_FAULT_CAPACITY;
+    unit->PendingFaults[tail] = *captured;
+    unit->PendingCount++;
+}
+
+// Pop the oldest captured fault snapshot from the unit's ring.
+// Hold FaultLock.
+static bool
+__DequeueCapturedFaultLocked(
+    _In_  SMMU500Unit_t*           unit,
+    _Out_ SMMU500CapturedFault_t*  capturedOut)
+{
+    if (unit->PendingCount == 0) {
+        return false;
+    }
+
+    *capturedOut = unit->PendingFaults[unit->PendingHead];
+    unit->PendingHead = (unit->PendingHead + 1U) % SMMU500_PENDING_FAULT_CAPACITY;
+    unit->PendingCount--;
+    return true;
+}
+
+// Inspects queued ISR snapshots (without removing them) for any fatal unit
+// failure so FaultCheck/FaultCheckAll catch failures even after the ISR
+// cleared the hardware status register. Hold FaultLock.
+static bool
+__FindPendingFailureLocked(
+    _In_  SMMU500Unit_t*           unit,
+    _In_  bool                     includeContext,
+    _Out_ SMMU500CapturedFault_t*  failureOut,
+    _Out_ const char**             reasonOut)
+{
+    for (uint32_t i = 0; i < unit->PendingCount; i++) {
+        uint32_t                      index = (unit->PendingHead + i) % SMMU500_PENDING_FAULT_CAPACITY;
+        const SMMU500CapturedFault_t* captured = &unit->PendingFaults[index];
+        __SMMU500FaultSnapshot_t      snapshot;
+        const __SMMU500DeviceFault_t* entry;
+        const char*                   reason;
+
+        if (captured->Source == SMMU500FaultSourceContext && !includeContext) {
+            continue;
+        }
+
+        __SnapshotFromCaptured(captured, &snapshot);
+        if (captured->Source == SMMU500FaultSourceGlobal) {
+            entry = __FindDeviceFault(g_globalFaults, SIZEOF_ARRAY(g_globalFaults), snapshot.Status);
+            reason = __GlobalFailureReason(entry, snapshot.Status);
+        } else {
+            entry = __FindDeviceFault(g_contextFaults, SIZEOF_ARRAY(g_contextFaults), snapshot.Status);
+            reason = __ContextFailureReason(unit, entry, &snapshot);
+        }
+
+        if (reason != NULL) {
+            *failureOut = *captured;
+            *reasonOut = reason;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Log a captured global fault and fail the unit permanently.
+static void
+__FailForCapturedGlobal(
+    _In_ SMMU500Unit_t*                 unit,
+    _In_ const SMMU500CapturedFault_t*  captured,
+    _In_ const char*                    reason)
+{
+    ERROR("__FailForGlobalFault: %s at %llx, SID %u, GFSR %x, GFAR %llx, GFSYNR0 %x, GFSYNR2 %x",
+          reason, unit->Description.RegisterBase, captured->StreamID, captured->Status,
+          captured->Address, captured->Syndrome, captured->ExtraSyndrome);
+    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
+    SMMU500FaultDisableGlobalInterrupts(unit);
+}
+
+// Log a captured context bank fault and fail the unit permanently.
+static void
+__FailForCapturedContext(
+    _In_ SMMU500Unit_t*                 unit,
+    _In_ const SMMU500CapturedFault_t*  captured,
+    _In_ const char*                    reason)
+{
+    ERROR("__FailForContextFault: %s at %llx, bank %u, SID %u, FSR %x, FAR %llx, FSYNR0 %x",
+          reason, unit->Description.RegisterBase, captured->Bank, captured->StreamID,
+          captured->Status, captured->Address, captured->Syndrome);
+    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
+    SMMU500FaultDisableGlobalInterrupts(unit);
+}
+
+// Capture and acknowledge a pending global fault inside the ISR so
+// level-triggered global/config fault lines de-assert immediately.
+// Hold FaultLock.
+static bool
+__CaptureGlobalFaultLocked(
+    _In_ SMMU500Unit_t* unit)
+{
+    __SMMU500FaultSnapshot_t      snapshot;
+    SMMU500CapturedFault_t        captured;
+    const __SMMU500DeviceFault_t* entry;
+    const char*                   reason;
+    uint32_t                      status;
+    uint32_t                      clearMask;
+
+    status = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSR);
+    if ((status & SMMU500_GFSR_W1C) == 0) {
+        return false;
+    }
+
+    __ReadGlobalFault(unit, status, &snapshot);
+    captured.Source = SMMU500FaultSourceGlobal;
+    captured.Bank = 0;
+    captured.Status = snapshot.Status;
+    captured.Syndrome = snapshot.Syndrome;
+    captured.ExtraSyndrome = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR2);
+    captured.StreamID = snapshot.StreamID;
+    captured.Address = snapshot.Address;
+    captured.Write = snapshot.Write;
+
+    __EnqueueCapturedFaultLocked(unit, &captured);
+
+    entry = __FindDeviceFault(g_globalFaults, SIZEOF_ARRAY(g_globalFaults), status);
+    reason = __GlobalFailureReason(entry, status);
+    clearMask = status & SMMU500_GFSR_W1C;
+    if (reason == NULL) {
+        clearMask |= SMMU500_GFSR_MULTI;
+    }
+    __ClearStatus(unit, SMMU500_GFSR, clearMask);
+    return true;
+}
+
+// Capture and acknowledge a pending fault on one Vali-managed context bank
+// inside the ISR. If the bank reports FSR.SS (stalled transaction), clearing
+// CB_SCTLR.CFIE prevents a level-triggered interrupt storm because software
+// does not resume stalled transactions. Hold FaultLock.
+static bool
+__CaptureContextFaultLocked(
+    _In_ SMMU500Unit_t* unit,
+    _In_ uint32_t       bank)
+{
+    uint32_t                      bankOffset = __SMMU500ContextBankOffset(unit, bank);
+    __SMMU500FaultSnapshot_t      snapshot;
+    SMMU500CapturedFault_t        captured;
+    const __SMMU500DeviceFault_t* entry;
+    const char*                   reason;
+    uint32_t                      status;
+    uint32_t                      clearMask;
+    uint32_t                      control;
+
+    status = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_FSR);
+    if ((status & SMMU500_FSR_FAULTS) == 0) {
+        return false;
+    }
+
+    __ReadContextFault(unit, bank, status, &snapshot);
+    captured.Source = SMMU500FaultSourceContext;
+    captured.Bank = bank;
+    captured.Status = snapshot.Status;
+    captured.Syndrome = snapshot.Syndrome;
+    captured.ExtraSyndrome = 0;
+    captured.StreamID = snapshot.StreamID;
+    captured.Address = snapshot.Address;
+    captured.Write = snapshot.Write;
+
+    __EnqueueCapturedFaultLocked(unit, &captured);
+
+    if ((status & SMMU500_FSR_SS) != 0) {
+        control = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_SCTLR);
+        __SMMU500Write32(unit->Base.Registers, bankOffset + SMMU500_CB_SCTLR, control & ~SMMU500_SCTLR_CFIE);
+        __SMMU500Barrier();
+    }
+
+    entry = __FindDeviceFault(g_contextFaults, SIZEOF_ARRAY(g_contextFaults), status);
+    reason = __ContextFailureReason(unit, entry, &snapshot);
+    clearMask = status & SMMU500_FSR_W1C;
+    if (reason == NULL) {
+        clearMask |= SMMU500_FSR_MULTI;
+    }
+    __ClearStatus(unit, bankOffset + SMMU500_CB_FSR, clearMask);
+    return true;
+}
+
+// Kernel interrupt handler for one deduplicated MMU-500 SPI line.
+// Runs in interrupt context without acquiring the unit mutex.
+static irqstatus_t
+__SMMU500InterruptHandler(
+    _In_ InterruptFunctionTable_t* functions,
+    _In_ void*                     context)
+{
+    SMMU500InterruptEntry_t* entry = context;
+    SMMU500Unit_t*           unit = entry->Unit;
+    bool                     handled = false;
+
+    (void)functions;
+
+    SpinlockAcquireIrq(&unit->FaultLock);
+    if (entry->GlobalFault || entry->ConfigFault) {
+        if (__CaptureGlobalFaultLocked(unit)) {
+            handled = true;
+        }
+    }
+
+    for (uint32_t word = 0; word < 2U; word++) {
+        uint64_t mask = entry->ContextMask[word] & unit->ManagedBanks[word];
+
+        while (mask != 0) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(mask);
+            uint32_t bank = word * 64U + bit;
+
+            if (bank < unit->ContextCount && __CaptureContextFaultLocked(unit, bank)) {
+                handled = true;
+            }
+            mask &= mask - 1ULL;
+        }
+    }
+    SpinlockReleaseIrq(&unit->FaultLock);
+
+    if (handled && unit->FaultNotify != NULL) {
+        unit->FaultNotify(unit->FaultNotifyContext);
+    }
+    return handled ? IRQSTATUS_HANDLED : IRQSTATUS_NOT_HANDLED;
+}
+
+// Find an existing interrupt entry for line, or allocate a new one in
+// unit->Interrupts. Returns NULL if the table is full.
+static SMMU500InterruptEntry_t*
+__GetOrAddInterruptEntry(
+    _In_ SMMU500Unit_t* unit,
+    _In_ uint32_t       line,
+    _In_ uint32_t       flags)
+{
+    SMMU500InterruptEntry_t* entry;
+
+    for (uint32_t i = 0; i < unit->InterruptCount; i++) {
+        if (unit->Interrupts[i].Line == line) {
+            return &unit->Interrupts[i];
+        }
+    }
+
+    if (unit->InterruptCount >= SMMU500_MAX_INTERRUPTS) {
+        return NULL;
+    }
+
+    entry = &unit->Interrupts[unit->InterruptCount++];
+    entry->Unit = unit;
+    entry->Line = line;
+    entry->Flags = flags;
+    entry->Handle = UUID_INVALID;
+    entry->GlobalFault = false;
+    entry->ConfigFault = false;
+    entry->ContextMask[0] = 0;
+    entry->ContextMask[1] = 0;
+    return entry;
+}
+
+void
+SMMU500FaultRegisterInterrupts(
+    _In_ SMMU500Unit_t* unit)
+{
+    bool                     haveGlobal = false;
+    bool                     haveConfig = false;
+    uint32_t                 expectedBanks = 0;
+    uint32_t                 wiredBanks = 0;
+    SMMU500InterruptEntry_t* entry;
+
+    unit->InterruptCount = 0;
+    unit->GlobalIrqBits = 0;
+    unit->ContextIrqMask[0] = 0;
+    unit->ContextIrqMask[1] = 0;
+    unit->InterruptMode = SMMU500InterruptsDisabled;
+
+    if (unit->FaultNotify == NULL) {
+        return;
+    }
+
+    if (unit->Description.Mmu500.GlobalFault.Line != 0 &&
+        unit->Description.Mmu500.GlobalFault.Line != UINT32_MAX) {
+        entry = __GetOrAddInterruptEntry(
+            unit,
+            unit->Description.Mmu500.GlobalFault.Line,
+            unit->Description.Mmu500.GlobalFault.Flags
+        );
+        if (entry != NULL) {
+            entry->GlobalFault = true;
+        }
+    }
+
+    if (unit->Description.Mmu500.ConfigurationFault.Line != 0 &&
+        unit->Description.Mmu500.ConfigurationFault.Line != UINT32_MAX) {
+        entry = __GetOrAddInterruptEntry(
+            unit,
+            unit->Description.Mmu500.ConfigurationFault.Line,
+            unit->Description.Mmu500.ConfigurationFault.Flags
+        );
+        if (entry != NULL) {
+            entry->ConfigFault = true;
+        }
+    }
+
+    for (uint32_t bank = 0; bank < unit->ContextCount; bank++) {
+        const ArmSMMUInterrupt_t* irq;
+
+        if (unit->Contexts[bank].State == SMMU500ContextBankFirmware) {
+            continue;
+        }
+
+        expectedBanks++;
+        if (bank >= unit->Description.Mmu500.ContextInterruptCount) {
+            continue;
+        }
+
+        irq = &unit->Description.Mmu500.ContextInterrupts[bank];
+        if (irq->Line == 0 || irq->Line == UINT32_MAX) {
+            continue;
+        }
+
+        entry = __GetOrAddInterruptEntry(unit, irq->Line, irq->Flags);
+        if (entry != NULL) {
+            entry->ContextMask[bank >> 6] |= 1ULL << (bank & 63U);
+        }
+    }
+
+    for (uint32_t i = 0; i < unit->InterruptCount; i++) {
+        InterruptDescriptor_t descriptor = { 0 };
+        uuid_t                id;
+
+        entry = &unit->Interrupts[i];
+        descriptor.Line = (int)entry->Line;
+        descriptor.Pin = INTERRUPT_NONE;
+        descriptor.Vectors[0] = INTERRUPT_NONE;
+        descriptor.AcpiConform = entry->Flags | INTERRUPT_ACPICONFORM_SHAREABLE;
+        descriptor.Context = entry;
+        descriptor.ResourceTable.Handler = __SMMU500InterruptHandler;
+
+        id = __SMMU500InterruptRegister(&descriptor, INTERRUPT_KERNEL);
+        if (id == UUID_INVALID) {
+            WARNING("SMMU500FaultRegisterInterrupts: registering line %u at %llx failed",
+                    entry->Line, unit->Description.RegisterBase);
+            continue;
+        }
+
+        entry->Handle = id;
+        if (entry->GlobalFault) {
+            haveGlobal = true;
+        }
+        if (entry->ConfigFault) {
+            haveConfig = true;
+        }
+        unit->ContextIrqMask[0] |= entry->ContextMask[0];
+        unit->ContextIrqMask[1] |= entry->ContextMask[1];
+    }
+
+    for (uint32_t bank = 0; bank < unit->ContextCount; bank++) {
+        if (unit->Contexts[bank].State != SMMU500ContextBankFirmware &&
+            __SMMU500BankHasInterrupt(unit, bank)) {
+            wiredBanks++;
+        }
+    }
+
+    if (haveGlobal) {
+        unit->GlobalIrqBits |= SMMU500_CR0_GFIE;
+    }
+    if (haveConfig) {
+        unit->GlobalIrqBits |= SMMU500_CR0_GCFGFIE;
+    }
+
+    if (haveGlobal && wiredBanks == expectedBanks) {
+        unit->InterruptMode = SMMU500InterruptsActive;
+        DEBUG("SMMU500FaultRegisterInterrupts: unit %llx using interrupts (%u lines, %u banks)",
+              unit->Description.RegisterBase, unit->InterruptCount, wiredBanks);
+    } else if (haveGlobal || haveConfig || wiredBanks != 0) {
+        unit->InterruptMode = SMMU500InterruptsPartial;
+        WARNING("SMMU500FaultRegisterInterrupts: unit %llx has partial interrupts (global %u, config %u, "
+                "%u of %u banks), falling back to polling",
+                unit->Description.RegisterBase, haveGlobal ? 1U : 0U, haveConfig ? 1U : 0U,
+                wiredBanks, expectedBanks);
+    } else {
+        unit->InterruptMode = SMMU500InterruptsDisabled;
+        WARNING("SMMU500FaultRegisterInterrupts: unit %llx has no registered fault interrupts, "
+                "falling back to polling",
+                unit->Description.RegisterBase);
+    }
+}
+
+void
+SMMU500FaultUnregisterInterrupts(
+    _In_ SMMU500Unit_t* unit)
+{
+    for (uint32_t i = 0; i < unit->InterruptCount; i++) {
+        SMMU500InterruptEntry_t* entry = &unit->Interrupts[i];
+        oserr_t                  status;
+
+        if (entry->Handle == UUID_INVALID) {
+            continue;
+        }
+
+        status = __SMMU500InterruptUnregister(entry->Handle);
+        if (status != OS_EOK) {
+            WARNING("SMMU500FaultUnregisterInterrupts: unregistering line %u at %llx failed: %u",
+                    entry->Line, unit->Description.RegisterBase, status);
+        }
+        entry->Handle = UUID_INVALID;
+    }
+
+    unit->InterruptCount = 0;
+    unit->GlobalIrqBits = 0;
+    unit->ContextIrqMask[0] = 0;
+    unit->ContextIrqMask[1] = 0;
+    unit->InterruptMode = SMMU500InterruptsDisabled;
+}
+
 oserr_t
 SMMU500FaultCheck(
     _In_ SMMU500Unit_t* unit)
 {
     __SMMU500FaultSnapshot_t      snapshot;
+    SMMU500CapturedFault_t        captured;
     const __SMMU500DeviceFault_t* entry;
     uint32_t                      status;
     const char*                   reason;
@@ -358,9 +798,18 @@ SMMU500FaultCheck(
     }
 
     // Device faults stay latched so Poll can return their records. Only a
-    // unit failure is acted on here.
+    // unit failure is acted on here. Also check snapshots captured by an ISR
+    // that already acknowledged GFSR.
+    SpinlockAcquireIrq(&unit->FaultLock);
+    if (__FindPendingFailureLocked(unit, false, &captured, &reason)) {
+        __FailForCapturedGlobal(unit, &captured, reason);
+        SpinlockReleaseIrq(&unit->FaultLock);
+        return OS_ECANCELLED;
+    }
+
     status = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSR);
     if ((status & SMMU500_GFSR_W1C) == 0) {
+        SpinlockReleaseIrq(&unit->FaultLock);
         return OS_EOK;
     }
 
@@ -368,9 +817,19 @@ SMMU500FaultCheck(
     reason = __GlobalFailureReason(entry, status);
     if (reason != NULL) {
         __ReadGlobalFault(unit, status, &snapshot);
-        __FailForGlobalFault(unit, &snapshot, reason);
+        captured.Source = SMMU500FaultSourceGlobal;
+        captured.Bank = 0;
+        captured.Status = snapshot.Status;
+        captured.Syndrome = snapshot.Syndrome;
+        captured.ExtraSyndrome = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR2);
+        captured.StreamID = snapshot.StreamID;
+        captured.Address = snapshot.Address;
+        captured.Write = snapshot.Write;
+        __FailForCapturedGlobal(unit, &captured, reason);
+        SpinlockReleaseIrq(&unit->FaultLock);
         return OS_ECANCELLED;
     }
+    SpinlockReleaseIrq(&unit->FaultLock);
     return OS_EOK;
 }
 
@@ -386,8 +845,10 @@ __CheckContextFault(
     uint32_t                      status;
     const char*                   reason;
 
+    SpinlockAcquireIrq(&unit->FaultLock);
     status = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_FSR);
     if ((status & SMMU500_FSR_FAULTS) == 0) {
+        SpinlockReleaseIrq(&unit->FaultLock);
         return;
     }
 
@@ -396,21 +857,41 @@ __CheckContextFault(
     reason = __ContextFailureReason(unit, entry, &snapshot);
     if (reason != NULL) {
         __FailForContextFault(unit, bank, &snapshot, reason);
+        SMMU500FaultDisableGlobalInterrupts(unit);
     }
+    SpinlockReleaseIrq(&unit->FaultLock);
 }
 
 oserr_t
 SMMU500FaultCheckAll(
     _In_ SMMU500Unit_t* unit)
 {
-    oserr_t status;
+    SMMU500CapturedFault_t captured;
+    const char*            reason;
+    oserr_t                status;
 
     status = SMMU500FaultCheck(unit);
     if (status != OS_EOK) {
         return status;
     }
 
+    SpinlockAcquireIrq(&unit->FaultLock);
+    if (__FindPendingFailureLocked(unit, true, &captured, &reason)) {
+        if (captured.Source == SMMU500FaultSourceGlobal) {
+            __FailForCapturedGlobal(unit, &captured, reason);
+        } else {
+            __FailForCapturedContext(unit, &captured, reason);
+        }
+        SpinlockReleaseIrq(&unit->FaultLock);
+        return OS_ECANCELLED;
+    }
+    SpinlockReleaseIrq(&unit->FaultLock);
+
     for (uint32_t bank = 0; bank < unit->ContextCount && !DMAIOMMUUnitBaseIsUnreliable(&unit->Base); bank++) {
+        // Firmware-owned banks are never judged or touched by Vali.
+        if (unit->Contexts[bank].State == SMMU500ContextBankFirmware) {
+            continue;
+        }
         __CheckContextFault(unit, bank);
     }
     return DMAIOMMUUnitCheck(unit->Base.Backend);
@@ -424,26 +905,40 @@ __PollGlobalFault(
     _Out_ DMAIOMMUFault_t* fault)
 {
     __SMMU500FaultSnapshot_t      snapshot;
+    SMMU500CapturedFault_t        captured;
     const __SMMU500DeviceFault_t* entry;
     uint32_t                      status;
     const char*                   reason;
 
+    SpinlockAcquireIrq(&unit->FaultLock);
     status = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSR);
     if ((status & SMMU500_GFSR_W1C) == 0) {
+        SpinlockReleaseIrq(&unit->FaultLock);
         return false;
     }
 
     __ReadGlobalFault(unit, status, &snapshot);
+    captured.Source = SMMU500FaultSourceGlobal;
+    captured.Bank = 0;
+    captured.Status = snapshot.Status;
+    captured.Syndrome = snapshot.Syndrome;
+    captured.ExtraSyndrome = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR2);
+    captured.StreamID = snapshot.StreamID;
+    captured.Address = snapshot.Address;
+    captured.Write = snapshot.Write;
+
     entry = __FindDeviceFault(g_globalFaults, SIZEOF_ARRAY(g_globalFaults), status);
     reason = __GlobalFailureReason(entry, status);
     if (reason != NULL) {
-        __FailForGlobalFault(unit, &snapshot, reason);
+        __FailForCapturedGlobal(unit, &captured, reason);
         __ClearStatus(unit, SMMU500_GFSR, status & SMMU500_GFSR_W1C);
+        SpinlockReleaseIrq(&unit->FaultLock);
         return false;
     }
 
     __FillDeviceFault(entry, &snapshot, fault);
     __ClearStatus(unit, SMMU500_GFSR, (status & SMMU500_GFSR_W1C) | SMMU500_GFSR_MULTI);
+    SpinlockReleaseIrq(&unit->FaultLock);
     return true;
 }
 
@@ -462,8 +957,10 @@ __PollContextFault(
     uint32_t                      status;
     const char*                   reason;
 
+    SpinlockAcquireIrq(&unit->FaultLock);
     status = __SMMU500Read32(unit->Base.Registers, statusOffset);
     if ((status & SMMU500_FSR_FAULTS) == 0) {
+        SpinlockReleaseIrq(&unit->FaultLock);
         return false;
     }
 
@@ -472,13 +969,70 @@ __PollContextFault(
     reason = __ContextFailureReason(unit, entry, &snapshot);
     if (reason != NULL) {
         __FailForContextFault(unit, bank, &snapshot, reason);
+        SMMU500FaultDisableGlobalInterrupts(unit);
         __ClearStatus(unit, statusOffset, status & SMMU500_FSR_W1C);
+        SpinlockReleaseIrq(&unit->FaultLock);
         return false;
     }
 
     __FillDeviceFault(entry, &snapshot, fault);
     __ClearStatus(unit, statusOffset, (status & SMMU500_FSR_W1C) | SMMU500_FSR_MULTI);
+    SpinlockReleaseIrq(&unit->FaultLock);
     return true;
+}
+
+// Drain snapshots captured by ISRs before polling live registers.
+static uint32_t
+__DrainPendingFaults(
+    _In_  SMMU500Unit_t*   unit,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity)
+{
+    uint32_t count = 0;
+
+    SpinlockAcquireIrq(&unit->FaultLock);
+    if (unit->PendingOverflow && count < capacity) {
+        unit->PendingOverflow = false;
+        faults[count++] = (DMAIOMMUFault_t) {
+            .Kind = DMAIOMMUFaultReportsLost,
+            .Flags = 0,
+            .HardwareID = 0,
+            .Code = 0,
+            .DeviceAddress = 0
+        };
+    }
+
+    while (count < capacity) {
+        SMMU500CapturedFault_t        captured;
+        __SMMU500FaultSnapshot_t      snapshot;
+        const __SMMU500DeviceFault_t* entry;
+        const char*                   reason;
+
+        if (!__DequeueCapturedFaultLocked(unit, &captured)) {
+            break;
+        }
+
+        __SnapshotFromCaptured(&captured, &snapshot);
+        if (captured.Source == SMMU500FaultSourceGlobal) {
+            entry = __FindDeviceFault(g_globalFaults, SIZEOF_ARRAY(g_globalFaults), snapshot.Status);
+            reason = __GlobalFailureReason(entry, snapshot.Status);
+            if (reason != NULL) {
+                __FailForCapturedGlobal(unit, &captured, reason);
+                continue;
+            }
+        } else {
+            entry = __FindDeviceFault(g_contextFaults, SIZEOF_ARRAY(g_contextFaults), snapshot.Status);
+            reason = __ContextFailureReason(unit, entry, &snapshot);
+            if (reason != NULL) {
+                __FailForCapturedContext(unit, &captured, reason);
+                continue;
+            }
+        }
+
+        __FillDeviceFault(entry, &snapshot, &faults[count++]);
+    }
+    SpinlockReleaseIrq(&unit->FaultLock);
+    return count;
 }
 
 oserr_t
@@ -490,17 +1044,30 @@ SMMU500FaultPoll(
 {
     uint32_t count = 0;
 
-    // The global record goes first. capacity is at least 1, so it always fits.
-    if (__PollGlobalFault(unit, &faults[count])) {
+    // Drain any faults already captured and acknowledged by interrupt handlers.
+    count = __DrainPendingFaults(unit, faults, capacity);
+
+    // Check live global status if output buffer still has room.
+    if (count < capacity && __PollGlobalFault(unit, &faults[count])) {
         count++;
     }
 
-    // Banks are read in index order. Once faults is full, the remaining banks
-    // are not read, so their status stays latched for the next call.
+    // Banks are read in index order. Firmware-owned banks are skipped. Once
+    // faults is full, the remaining banks are not read, so their status stays
+    // latched for the next call.
     for (uint32_t bank = 0; bank < unit->ContextCount && count < capacity; bank++) {
+        if (unit->Contexts[bank].State == SMMU500ContextBankFirmware) {
+            continue;
+        }
         if (__PollContextFault(unit, bank, &faults[count])) {
             count++;
         }
+    }
+
+    if (DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
+        SpinlockAcquireIrq(&unit->FaultLock);
+        SMMU500FaultDisableGlobalInterrupts(unit);
+        SpinlockReleaseIrq(&unit->FaultLock);
     }
 
     *countOut = count;

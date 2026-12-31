@@ -42,7 +42,8 @@
 // Prepare -> Publish/Cancel.
 typedef struct __DomainCreateWork {
     OSDmaDomainParameters_t   Parameters;
-    uint32_t                  HardwareIDs[DMA_DOMAIN_MAX_MEMBERS];
+    uint32_t                  HardwareIDs[DMA_MANAGER_MAX_ATTACHMENTS];
+    uint32_t                  HardwareIDCount;
     enum SHMDeviceCachePolicy CachePolicy;
     DMADomainLayout_t         Layout;
     uint64_t                  DoorbellPages[DMA_DOMAIN_MAX_MEMBERS];
@@ -67,6 +68,47 @@ struct DMADomainRegistration {
 // the domain is created. The requesters are checked by __ValidateRequesters
 // and the memory windows by __ValidateWindows. Unused entries must be zero, so
 // a later version can give them a meaning.
+// Tells whether every byte of AcpiPath is zero.
+static bool
+__AcpiPathIsEmpty(
+    _In_ const OSDmaDomainParameters_t* parameters)
+{
+    for (uint32_t i = 0; i < DMA_ACPI_PATH_MAX; i++) {
+        if (parameters->AcpiPath[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Tells whether AcpiPath holds a non-empty NUL-terminated absolute ACPI path
+// starting with '\\' with zeroed trailing bytes.
+static bool
+__AcpiPathIsValid(
+    _In_ const OSDmaDomainParameters_t* parameters)
+{
+    uint32_t length = 0;
+
+    if (parameters->AcpiPath[0] != '\\') {
+        return false;
+    }
+
+    while (length < DMA_ACPI_PATH_MAX && parameters->AcpiPath[length] != '\0') {
+        length++;
+    }
+
+    if (length == 0 || length >= DMA_ACPI_PATH_MAX) {
+        return false;
+    }
+
+    for (uint32_t i = length + 1; i < DMA_ACPI_PATH_MAX; i++) {
+        if (parameters->AcpiPath[i] != '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static oserr_t
 __ValidateCreateParameters(
     _In_ const OSDmaDomainParameters_t* parameters)
@@ -78,6 +120,15 @@ __ValidateCreateParameters(
     }
 
     if (parameters->Requesters[0].Kind == DMA_REQUESTER_DEVICE_TREE && parameters->WindowCount != 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (parameters->Requesters[0].Kind == DMA_REQUESTER_ACPI) {
+        if (parameters->RequesterCount != 1 || parameters->WindowCount != 0 ||
+            !__AcpiPathIsValid(parameters)) {
+            return OS_EINVALPARAMS;
+        }
+    } else if (!__AcpiPathIsEmpty(parameters)) {
         return OS_EINVALPARAMS;
     }
 
@@ -172,7 +223,9 @@ __RequesterProblem(
         return NULL;
     }
 
-    if (requester->Kind != DMA_REQUESTER_PCI && requester->Kind != DMA_REQUESTER_DEVICE_TREE) {
+    if (requester->Kind != DMA_REQUESTER_PCI &&
+        requester->Kind != DMA_REQUESTER_DEVICE_TREE &&
+        requester->Kind != DMA_REQUESTER_ACPI) {
         return "its kind is unknown";
     }
 
@@ -188,6 +241,18 @@ __RequesterProblem(
         problem = __PciPathProblem(requester);
         if (problem != NULL) {
             return problem;
+        }
+    } else if (requester->Kind == DMA_REQUESTER_ACPI) {
+        if (requester->Segment != 0) {
+            return "an ACPI device cannot have a segment";
+        }
+
+        if (requester->Id != 0) {
+            return "an ACPI device cannot have a numeric requester ID";
+        }
+
+        if (!__PciPathIsEmpty(requester)) {
+            return "an ACPI device cannot have a PCI path";
         }
     } else {
         if (requester->Segment != 0) {
@@ -344,6 +409,48 @@ __ResolveRequesters(
     uint64_t                       limit = parameters->AddressLimit;
     oserr_t                        status;
 
+    if (parameters->Requesters[0].Kind == DMA_REQUESTER_ACPI) {
+        uint32_t hardwareIDCount = 0;
+        uint64_t routeLimit = 0;
+
+        status = ArchIommuResolveAcpiDomain(
+            parameters->AcpiPath,
+            &unit,
+            &work->HardwareIDs[0],
+            DMA_MANAGER_MAX_ATTACHMENTS,
+            &hardwareIDCount,
+            &cachePolicy,
+            &routeLimit
+        );
+        if (status != OS_EOK) {
+            WARNING("__ResolveRequesters: ACPI device %s has no usable IOMMU route: %u",
+                    parameters->AcpiPath, status);
+            return status;
+        }
+
+        if (hardwareIDCount == 0 || hardwareIDCount > DMA_MANAGER_MAX_ATTACHMENTS) {
+            WARNING("__ResolveRequesters: ACPI device %s returned invalid hardware ID count %u",
+                    parameters->AcpiPath, hardwareIDCount);
+            return OS_ENOTSUPPORTED;
+        }
+
+        if (cachePolicy != SHMDeviceCacheCoherent &&
+            cachePolicy != SHMDeviceCacheNonCoherent) {
+            WARNING("__ResolveRequesters: ACPI device %s has unknown cache policy %u",
+                    parameters->AcpiPath, (uint32_t)cachePolicy);
+            return OS_ENOTSUPPORTED;
+        }
+
+        if (routeLimit < limit) {
+            limit = routeLimit;
+        }
+        work->HardwareIDCount = hardwareIDCount;
+        work->CachePolicy = cachePolicy;
+        *unitOut = unit;
+        *limitOut = limit;
+        return OS_EOK;
+    }
+
     for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
         const OSDmaRequester_t* requester = &parameters->Requesters[i];
         DMAIOMMURoute_t         route;
@@ -387,6 +494,7 @@ __ResolveRequesters(
         }
     }
 
+    work->HardwareIDCount = parameters->RequesterCount;
     work->CachePolicy = cachePolicy;
     *unitOut = unit;
     *limitOut = limit;
@@ -582,10 +690,17 @@ __LogCreatedDomain(
           (unsigned long long)work->Layout.AddressLimit,
           parameters->RequesterCount, parameters->DeviceCount, parameters->WindowCount);
 
-    for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
-        DEBUG("__LogCreatedDomain: domain %llu requester %u:%04x has hardware ID 0x%x",
-              (unsigned long long)id, parameters->Requesters[i].Segment, parameters->Requesters[i].Id,
-              work->HardwareIDs[i]);
+    if (parameters->Requesters[0].Kind == DMA_REQUESTER_ACPI) {
+        for (uint32_t i = 0; i < work->HardwareIDCount; i++) {
+            DEBUG("__LogCreatedDomain: domain %llu ACPI %s has hardware ID 0x%x",
+                  (unsigned long long)id, parameters->AcpiPath, work->HardwareIDs[i]);
+        }
+    } else {
+        for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
+            DEBUG("__LogCreatedDomain: domain %llu requester %u:%04x has hardware ID 0x%x",
+                  (unsigned long long)id, parameters->Requesters[i].Segment, parameters->Requesters[i].Id,
+                  work->HardwareIDs[i]);
+        }
     }
 
     for (uint32_t i = 0; i < parameters->DeviceCount; i++) {
@@ -710,7 +825,7 @@ __CreateAndConnectDomain(
         .CachePolicy = work->CachePolicy,
         .AddressLimit = work->Layout.AddressLimit,
         .HardwareIDs = &work->HardwareIDs[0],
-        .HardwareIDCount = work->Parameters.RequesterCount,
+        .HardwareIDCount = work->HardwareIDCount,
         .Devices = &work->Parameters.Devices[0],
         .DeviceCount = work->Parameters.DeviceCount,
         .AddressSpace = {

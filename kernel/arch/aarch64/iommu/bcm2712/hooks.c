@@ -186,6 +186,25 @@ ArchIommuResolveAcpiDevice(
 }
 
 oserr_t
+ArchIommuResolveAcpiDomain(
+    _In_  const char*                path,
+    _Out_ DMAIOMMUUnit_t**           unitOut,
+    _Out_ uint32_t*                  hardwareIDs,
+    _In_  uint32_t                   capacity,
+    _Out_ uint32_t*                  countOut,
+    _Out_ enum SHMDeviceCachePolicy* cachePolicyOut,
+    _Out_ uint64_t*                  addressLimitOut)
+{
+    if (path == NULL || unitOut == NULL || hardwareIDs == NULL || capacity == 0 ||
+        countOut == NULL || cachePolicyOut == NULL || addressLimitOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    TRACE("ArchIommuResolveAcpiDomain: %s has no ACPI domain support on BCM2712", path);
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
 ArchIommuResolveDeviceTree(
     _In_  uint32_t         phandle,
     _Out_ DMAIOMMURoute_t* routeOut)

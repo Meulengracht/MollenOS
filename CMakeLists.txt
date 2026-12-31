@@ -71,6 +71,8 @@ option (VALI_ENABLE_EHCI "Enable support for USB 2.0" ON)
 option (VALI_ENABLE_EHCI_64BIT "Enable support for USB 2.0 64 bit addressing mode" OFF)
 option (VALI_RPI5_EARLY_SERIAL "Use RP1 UART0 (GPIO 14 and 15) as the kernel serial console on Raspberry Pi 5 boards" OFF)
 option (VALI_ARM64_GENI_CONSOLE "Use a Qualcomm GENI UART named by SPCR as the kernel serial console on generic ARM64" OFF)
+option (VALI_X86_IOMMU "Start Intel VT-d units and translate PCI device DMA on amd64" ON)
+option (VALI_X86_IOMMU_RESERVED_MEMORY "Start Intel VT-d units whose devices use firmware reserved memory, and map that memory (needs VALI_X86_IOMMU)" OFF)
 
 option (VALI_BUILD_UNIT_TESTS "Build unit tests" OFF)
 
@@ -213,6 +215,10 @@ add_custom_target(check-syscalls
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/generate_syscalls.py --check
         COMMENT "Checking generated syscall definitions"
         VERBATIM)
+add_custom_target(check-arch-layout
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/check_arch_layout.py --check
+        COMMENT "Checking kernel/arch/aarch64 module layout"
+        VERBATIM)
 
 # Detect whether diskbuilder is available on the host so we do
 # don't need to build it
@@ -283,10 +289,27 @@ add_subdirectory (modules)
 option(VALI_EDU_SELFTEST "Build the QEMU EDU single-message MSI validation driver" OFF)
 option(VALI_ROCKER_SELFTEST "Build the QEMU Rocker MSI-X validation driver" OFF)
 option(VALI_PCI_INTX_SELFTEST "Build the QEMU EDU ACPI/INTx validation driver" OFF)
+option(VALI_X86_IO_MAP_SELFTEST "Build the QEMU rtl8139 driver that checks the x86 I/O map refresh" OFF)
+option(VALI_X86_SMEP_SELFTEST "Build the QEMU EDU driver whose interrupt handler makes the kernel call a program" OFF)
+option(VALI_IOMMU_TESTDEV_SELFTEST "Build the QEMU iommu-testdev driver that checks what an IOMMU refuses" OFF)
+option(VALI_PCI_ACPI_NODE_SELFTEST "Build the QEMU pci-testdev driver that uses the ACPI node of its PCI function" OFF)
 if (VALI_EDU_SELFTEST AND VALI_PCI_INTX_SELFTEST)
     message(FATAL_ERROR "Choose one EDU test driver per image")
 endif ()
-if (VALI_EDU_SELFTEST OR VALI_ROCKER_SELFTEST OR VALI_PCI_INTX_SELFTEST)
+if (VALI_X86_SMEP_SELFTEST AND (VALI_EDU_SELFTEST OR VALI_PCI_INTX_SELFTEST))
+    message(FATAL_ERROR "VALI_X86_SMEP_SELFTEST needs an image of its own, as its EDU driver stops the kernel")
+endif ()
+if (VALI_X86_SMEP_SELFTEST AND NOT (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386"))
+    message(FATAL_ERROR "VALI_X86_SMEP_SELFTEST needs an x86 build, as SMEP is a feature of x86")
+endif ()
+if (VALI_X86_IO_MAP_SELFTEST AND NOT (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386"))
+    message(FATAL_ERROR "VALI_X86_IO_MAP_SELFTEST needs an x86 build, as it uses I/O ports")
+endif ()
+if (VALI_IOMMU_TESTDEV_SELFTEST AND VALI_PCI_ACPI_NODE_SELFTEST)
+    message(FATAL_ERROR "Choose one driver for QEMU's test device, as pci-testdev and iommu-testdev have the same PCI IDs")
+endif ()
+if (VALI_EDU_SELFTEST OR VALI_ROCKER_SELFTEST OR VALI_PCI_INTX_SELFTEST OR VALI_X86_IO_MAP_SELFTEST OR
+        VALI_X86_SMEP_SELFTEST OR VALI_IOMMU_TESTDEV_SELFTEST OR VALI_PCI_ACPI_NODE_SELFTEST)
     add_subdirectory(testing/modules testing-modules)
 endif ()
 

@@ -75,18 +75,26 @@
 // Capability bits read from IDR0 and IDR2 during probing.
 #define SMMU500_IDR0_STAGE2         (1U << 29) // S2TS: controller supports stage-2 translation.
 #define SMMU500_IDR0_MATCHING       (1U << 27) // SMS: controller supports stream-ID matching (SMR/S2CR).
-#define SMMU500_IDR0_EXTENDED       ((1U << 15) | (1U << 8)) // EXIDS/EXVMIDS: 16-bit extended IDs (unsupported).
+#define SMMU500_IDR0_EXVMIDS        (1U << 15) // EXVMIDS: 16-bit extended VMIDs (unsupported).
+#define SMMU500_IDR0_EXIDS          (1U << 8)  // EXIDS: 16-bit extended Stream IDs.
 #define SMMU500_IDR0_CTTW           (1U << 14) // Coherent Translation Table Walk tie-off signal.
 #define SMMU500_IDR2_GRANULE4K      (1U << 12) // PTF4KB: supports 4 KiB translation granules.
 
 // Global control bits (CR0).
 // CLIENTPD forces global bypass when set, so it stays 0. FAULTS enables global
-// fault recording. UNMATCHED_FAULT (USFCFG) forces unmatched Stream IDs to fault
-// instead of bypassing. PRIVATE_VMID keeps VMIDs isolated per context bank.
-// CR0_FIELDS masks the writable control bits checked after every write,
-// ensuring extended IDs, forced broadcasts, interrupts, and CLIENTPD stay 0.
+// fault recording (GFRE and GCFGFRE). GFIE and GCFGFIE enable the matching
+// global fault interrupts. EXIDENABLE switches SMR/S2CR to 16-bit Stream IDs.
+// UNMATCHED_FAULT (USFCFG) forces unmatched Stream IDs to fault instead of
+// bypassing. PRIVATE_VMID keeps VMIDs isolated per context bank.
+// CR0_FIELDS masks the writable control bits checked after every write.
 #define SMMU500_CR0_CLIENTPD        (1U << 0)
-#define SMMU500_CR0_FAULTS          ((1U << 1) | (1U << 4))
+#define SMMU500_CR0_GFRE            (1U << 1)
+#define SMMU500_CR0_GFIE            (1U << 2)
+#define SMMU500_CR0_EXIDENABLE      (1U << 3)
+#define SMMU500_CR0_GCFGFRE         (1U << 4)
+#define SMMU500_CR0_GCFGFIE         (1U << 5)
+#define SMMU500_CR0_FAULTS          (SMMU500_CR0_GFRE | SMMU500_CR0_GCFGFRE)
+#define SMMU500_CR0_FAULT_IRQS      (SMMU500_CR0_GFIE | SMMU500_CR0_GCFGFIE)
 #define SMMU500_CR0_UNMATCHED_FAULT (1U << 10)
 #define SMMU500_CR0_PRIVATE_VMID    ((1U << 11) | (1U << 12))
 #define SMMU500_CR0_FIELDS          (0x8000FC3FU)
@@ -94,29 +102,49 @@
 // Auxiliary cache and prefetch controls cleared during unit startup.
 #define SMMU500_ACR_CACHE_LOCK      (1U << 26) // Locks page-table cache lines (MMU-500 r2p0+).
 #define SMMU500_ACR_BYPASS_CACHE    ((1U << 10) | (1U << 9) | (1U << 8)) // Forces cache bypass on TLB/PTW.
-#define SMMU500_ACTLR_PREFETCH      (1U << 1)  // Enables speculative table prefetch in a context bank.
+#define SMMU500_ACTLR_PREFETCH      (1U << 1)  // Enables speculative table prefetch in a context bank (CPRE).
 
 // Stream match (SMR) and stream routing (S2CR) bits and verification masks.
-// SMR_FIELDS checks the VALID bit (31) and ID/MASK bits while skipping bit 15
-// (reserved/EXID). S2CR_FIELDS checks type, transient/cache hints, and CBNDX.
+// In standard 15-bit mode, SMR bit 31 is VALID, bits [30:16] are MASK, and bits
+// [14:0] are ID (SMR_FIELDS skips bit 15). In extended 16-bit EXIDS mode, SMR
+// bits [31:16] are MASK, bits [15:0] are ID, and VALID moves to S2CR bit 10.
+// S2CR_FIELDS checks type, transient/cache hints, and CBNDX.
 // S2CR_FAULT_FIELDS checks only the 2-bit routing TYPE field [17:16].
-#define SMMU500_SMR_VALID           (1U << 31)
-#define SMMU500_SMR_FIELDS          0xFFFF7FFFU
-#define SMMU500_S2CR_FAULT          (2U << 16)
-#define SMMU500_S2CR_FIELDS         0x030300FFU
-#define SMMU500_S2CR_FAULT_FIELDS   (3U << 16)
+#define SMMU500_SMR_VALID               (1U << 31)
+#define SMMU500_SMR_FIELDS              0xFFFF7FFFU
+#define SMMU500_SMR_EXID_FIELDS         0xFFFFFFFFU
+#define SMMU500_SMR_ID_MASK             0x7FFFU
+#define SMMU500_SMR_MASK_SHIFT          16U
+#define SMMU500_SMR_EXID_ID_MASK        0xFFFFU
+#define SMMU500_S2CR_BANK_MASK          0xFFU
+#define SMMU500_S2CR_EXIDVALID          (1U << 10)
+#define SMMU500_S2CR_TYPE_SHIFT         16U
+#define SMMU500_S2CR_TYPE_MASK          (3U << SMMU500_S2CR_TYPE_SHIFT)
+#define SMMU500_S2CR_TYPE_TRANSLATE     0U
+#define SMMU500_S2CR_TYPE_BYPASS        (1U << SMMU500_S2CR_TYPE_SHIFT)
+#define SMMU500_S2CR_FAULT              (2U << SMMU500_S2CR_TYPE_SHIFT)
+#define SMMU500_S2CR_FIELDS             0x030300FFU
+#define SMMU500_S2CR_FAULT_FIELDS       SMMU500_S2CR_TYPE_MASK
+#define SMMU500_S2CR_EXID_FIELDS        (SMMU500_S2CR_FIELDS | SMMU500_S2CR_EXIDVALID)
+#define SMMU500_S2CR_EXID_FAULT_FIELDS  (SMMU500_S2CR_FAULT_FIELDS | SMMU500_S2CR_EXIDVALID)
 
 // Context bank configuration bits and verification masks.
-#define SMMU500_CBA2R_VA64          1U          // Select AArch64 64-bit translation table format.
-#define SMMU500_CBAR_FIELDS         0x000300FFU // Checks TYPE [17:16] (0 = stage 2) and VMID [7:0].
-#define SMMU500_CBA2R_FIELDS        1U          // Checks bit 0 (VA64).
+#define SMMU500_CBA2R_VA64              1U          // Select AArch64 64-bit translation table format.
+#define SMMU500_CBAR_TYPE_SHIFT         16U
+#define SMMU500_CBAR_TYPE_MASK          (3U << SMMU500_CBAR_TYPE_SHIFT)
+#define SMMU500_CBAR_TYPE_STAGE2        0U
+#define SMMU500_CBAR_TYPE_S1_S2_FAULT   (2U << SMMU500_CBAR_TYPE_SHIFT)
+#define SMMU500_CBAR_VMID_MASK          0xFFU
+#define SMMU500_CBAR_FIELDS             0x000300FFU // Checks TYPE [17:16] (0 = stage 2) and VMID [7:0].
+#define SMMU500_CBA2R_FIELDS            1U          // Checks bit 0 (VA64).
 
-// Context bank SCTLR: M (bit 0) enables translation and CFRE (bit 5) records
-// context faults in CB_FSR. CFCFG and CFIE stay 0 so faults terminate DMA
-// immediately instead of stalling the bus or firing context interrupts.
-#define SMMU500_SCTLR_ENABLE        1U
-#define SMMU500_SCTLR_FAULTS        (1U << 5)
-#define SMMU500_SCTLR_FIELDS        0x1F1U
+// Context bank SCTLR: M (bit 0) enables translation, CFRE (bit 5) records
+// context faults in CB_FSR, and CFIE (bit 6) raises the bank fault interrupt.
+// CFCFG stays 0 so faults terminate DMA immediately instead of stalling.
+#define SMMU500_SCTLR_ENABLE            1U
+#define SMMU500_SCTLR_FAULTS            (1U << 5)
+#define SMMU500_SCTLR_CFIE              (1U << 6)
+#define SMMU500_SCTLR_FIELDS            0x1F1U
 
 // Context bank stage-2 VTCR fields: write-back cacheable, outer-shareable
 // page-table walks. VTCR_FIELDS masks writable geometry and attribute bits.
@@ -183,22 +211,30 @@
 // in-memory hardware model. Production builds call the shared MMIO helpers in
 // <arm64/mmio.h> directly without a runtime dispatch branch.
 #ifdef SMMU500_TEST
+#include <interrupts/types.h>
 uint32_t SMMU500TestRead32(uintptr_t base, unsigned int offset);
 uint64_t SMMU500TestRead64(uintptr_t base, unsigned int offset);
 void SMMU500TestWrite32(uintptr_t base, unsigned int offset, uint32_t value);
 void SMMU500TestWrite64(uintptr_t base, unsigned int offset, uint64_t value);
 void SMMU500TestBarrier(void);
-#define __SMMU500Read32 SMMU500TestRead32
-#define __SMMU500Read64 SMMU500TestRead64
-#define __SMMU500Write32 SMMU500TestWrite32
-#define __SMMU500Write64 SMMU500TestWrite64
-#define __SMMU500Barrier SMMU500TestBarrier
+uuid_t SMMU500TestInterruptRegister(InterruptDescriptor_t* descriptor, unsigned int flags);
+oserr_t SMMU500TestInterruptUnregister(uuid_t id);
+#define __SMMU500Read32              SMMU500TestRead32
+#define __SMMU500Read64              SMMU500TestRead64
+#define __SMMU500Write32             SMMU500TestWrite32
+#define __SMMU500Write64             SMMU500TestWrite64
+#define __SMMU500Barrier             SMMU500TestBarrier
+#define __SMMU500InterruptRegister   SMMU500TestInterruptRegister
+#define __SMMU500InterruptUnregister SMMU500TestInterruptUnregister
 #else
-#define __SMMU500Read32 Arm64MmioRead32
-#define __SMMU500Read64 Arm64MmioRead64
-#define __SMMU500Write32 Arm64MmioWrite32
-#define __SMMU500Write64 Arm64MmioWrite64
-#define __SMMU500Barrier Arm64MmioBarrier
+#include <interrupts/interrupts.h>
+#define __SMMU500Read32              Arm64MmioRead32
+#define __SMMU500Read64              Arm64MmioRead64
+#define __SMMU500Write32             Arm64MmioWrite32
+#define __SMMU500Write64             Arm64MmioWrite64
+#define __SMMU500Barrier             Arm64MmioBarrier
+#define __SMMU500InterruptRegister   InterruptRegister
+#define __SMMU500InterruptUnregister InterruptUnregister
 #endif
 
 #endif //!__ARM_SMMU500_REGISTERS_H__

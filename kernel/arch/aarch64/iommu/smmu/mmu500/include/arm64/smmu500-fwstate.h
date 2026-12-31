@@ -52,6 +52,16 @@
 #define SMMU500_FIRMWARE_MAX_BANKS 256U
 
 /**
+ * Stream ID encoding used by the unit's SMR and S2CR registers.
+ */
+enum SMMU500StreamIdFormat {
+    // 15-bit ID in SMR[14:0], 15-bit mask in SMR[30:16], valid bit in SMR[31].
+    SMMU500StreamIdStandard = 0,
+    // 16-bit ID in SMR[15:0], 16-bit mask in SMR[31:16], valid bit in S2CR[10].
+    SMMU500StreamIdExtended
+};
+
+/**
  * Whether the unit was read.
  */
 enum SMMU500FirmwareStateKind {
@@ -96,6 +106,7 @@ typedef struct SMMU500FirmwareState {
     uint32_t                      SlotsRead;
     uint32_t                      BankCount;
     uint32_t                      StreamIdMask;
+    enum SMMU500StreamIdFormat    StreamIdFormat;
     uint32_t                      Matches[SMMU500_FIRMWARE_MAX_SLOTS];
     uint32_t                      Routes[SMMU500_FIRMWARE_MAX_SLOTS];
     struct {

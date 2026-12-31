@@ -112,7 +112,14 @@
 // Queue base attributes and status bits.
 #define SMMUV3_QUEUE_CACHEABLE     (1ULL << 62) // RAWAWB: mark queue or stream-table base memory write-back cacheable (read/write allocate).
 #define SMMUV3_QUEUE_ERROR_MASK    (0x7FU << 24) // ERR field in CMDQ_CONS (valid only while GERROR.CMDQ_ERR is active).
+#define SMMUV3_CMDQ_CONS_ERR_SHIFT 24U
+#define SMMUV3_CMDQ_CONS_ERR_MASK  0x7FU
 #define SMMUV3_EVENT_OVERFLOW      (1U << 31)   // OVFLG bit in EVTQ_PROD/CONS, toggled when events are dropped.
+
+// Interrupt control and global error bits.
+#define SMMUV3_IRQ_CTRL_GERROR_IRQEN (1U << 0)  // Enable wired GERROR interrupt.
+#define SMMUV3_IRQ_CTRL_EVENTQ_IRQEN (1U << 2)  // Enable wired event queue interrupt.
+#define SMMUV3_GERROR_CMDQ_ERR       (1U << 0)  // Command queue encountered an error.
 
 // Event record layout (32 bytes = four 64-bit words per ring entry), from
 // section 7.3 of the specification. Every record has the event number and the
@@ -188,19 +195,27 @@
 // memory barriers to an in-memory software register model. Production kernel
 // builds have no runtime dispatch and call the shared MMIO helpers in <arm64/mmio.h>.
 #ifdef SMMUV3_TEST
+#include <interrupts/interrupts.h>
 uint32_t SMMUv3TestRead32(uintptr_t base, unsigned int offset);
 void SMMUv3TestWrite32(uintptr_t base, unsigned int offset, uint32_t value);
 void SMMUv3TestWrite64(uintptr_t base, unsigned int offset, uint64_t value);
 void SMMUv3TestBarrier(void);
+uuid_t SMMUv3TestInterruptRegister(InterruptDescriptor_t* interrupt, unsigned int flags);
+oserr_t SMMUv3TestInterruptUnregister(uuid_t handle);
 #define __SMMUv3Read32 SMMUv3TestRead32
 #define __SMMUv3Write32 SMMUv3TestWrite32
 #define __SMMUv3Write64 SMMUv3TestWrite64
 #define __SMMUv3Barrier SMMUv3TestBarrier
+#define __SMMUv3InterruptRegister SMMUv3TestInterruptRegister
+#define __SMMUv3InterruptUnregister SMMUv3TestInterruptUnregister
 #else
+#include <interrupts/interrupts.h>
 #define __SMMUv3Read32 Arm64MmioRead32
 #define __SMMUv3Write32 Arm64MmioWrite32
 #define __SMMUv3Write64 Arm64MmioWrite64
 #define __SMMUv3Barrier Arm64MmioBarrier
+#define __SMMUv3InterruptRegister InterruptRegister
+#define __SMMUv3InterruptUnregister InterruptUnregister
 #endif
 
 #endif //!__ARM_SMMUV3_REGISTERS_H__

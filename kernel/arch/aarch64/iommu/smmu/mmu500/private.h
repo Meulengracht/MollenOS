@@ -29,15 +29,41 @@
 #include <dma/iommu/page-table.h>
 #include <dma/iommu/unit-base.h>
 #include <ds/list.h>
+#include <spinlock.h>
 #include <stdatomic.h>
 
 #include <arm64/smmu500.h>
+#include <arm64/smmu500-fwstate.h>
 #include <arm64/stage2-format.h>
 #include "registers.h"
 
 // Upper bound on context banks and stream match slots per controller, matching
 // the fixed 128-slot limits in the SMMU description and MMU-500 architecture.
 #define SMMU500_MAX_RESOURCES 128U
+
+// Maximum distinct interrupt lines tracked per controller (global fault,
+// configuration fault, and up to 128 context bank interrupts deduplicated).
+#define SMMU500_MAX_INTERRUPTS 130U
+
+// Fixed ring of fault snapshots captured in interrupt context before the
+// fault worker thread classifies and reports them.
+#define SMMU500_PENDING_FAULT_CAPACITY 32U
+
+// Total 8-bit VMIDs (0 is reserved, 1..255 are allocatable).
+#define SMMU500_VMID_COUNT 256U
+
+// Silicon revision errata bitmask recorded during probing.
+// - CACHE_LOCK: r2p0+ locks cache configuration behind ACR.CACHE_LOCK (bit 26).
+// - DISABLE_CPRE: Arm errata #826419, #841119, #842869, #1047329; clear
+//   CB_ACTLR.CPRE (bit 1) on every Vali-managed context bank.
+// - SMRG_LIMIT_128: Qualcomm hypervisor quirk where slots >= 128 are not
+//   trapped reliably; clamp SlotCount to 128.
+// - TLBI_BARRIER: insert a barrier between TLBI* writes and TLBGSYNC so the
+//   invalidation lands before global sync begins.
+#define SMMU500_ERRATUM_CACHE_LOCK     (1U << 0)
+#define SMMU500_ERRATUM_DISABLE_CPRE   (1U << 1)
+#define SMMU500_ERRATUM_SMRG_LIMIT_128 (1U << 2)
+#define SMMU500_ERRATUM_TLBI_BARRIER   (1U << 3)
 
 // Tracks how far hardware initialization progressed during SMMU500UnitStart.
 // Teardown checks this to skip register writes if startup never touched hardware.
@@ -80,16 +106,81 @@ typedef struct SMMU500Sync {
 DECL_STRUCT(SMMU500Space);
 typedef struct SMMU500Connection SMMU500Connection_t;
 
-// Tracks whether a hardware context bank slot is currently assigned to a space.
+// Hardware state of one context bank slot.
+enum SMMU500ContextBankState {
+    SMMU500ContextBankFree = 0,  // Available for Vali address spaces.
+    SMMU500ContextBankAllocated, // Assigned to a Vali SMMU500Space_t.
+    SMMU500ContextBankFirmware   // In use by firmware; never reset or polled.
+};
+
+// Tracks one hardware context bank slot.
 typedef struct SMMU500Context {
-    SMMU500Space_t* Space;
+    enum SMMU500ContextBankState State;
+    SMMU500Space_t*              Space;
+    uint32_t                     FirmwareVMID;
 } SMMU500Context_t;
 
-// Tracks one hardware stream match slot (SMR/S2CR pair) reserved by a space.
+// Allocation state of one hardware stream match slot (SMR/S2CR pair).
+enum SMMU500SlotState {
+    SMMU500SlotFree = 0,         // Unused slot available for allocation.
+    SMMU500SlotAllocated,        // Reserved for a Vali space.
+    SMMU500SlotFirmware,         // Active firmware slot preserved during startup.
+    SMMU500SlotFirmwareManaged   // Exact untranslated firmware slot taken over by Vali.
+};
+
+// Classification of a firmware-owned stream match slot.
+enum SMMU500FirmwareSlotKind {
+    SMMU500FirmwareSlotNone = 0,
+    SMMU500FirmwareSlotUntranslated, // Bypass or bank with SCTLR.M == 0.
+    SMMU500FirmwareSlotTranslating     // Translating bank or stage-2 fault bank.
+};
+
+// Tracks one hardware stream match slot (SMR/S2CR pair).
 typedef struct SMMU500StreamSlot {
-    bool     Reserved;
-    uint32_t SID;
+    enum SMMU500SlotState        State;
+    uint32_t                     SID;
+    uint32_t                     FirmwareSID;
+    uint32_t                     FirmwareMask;
+    uint32_t                     FirmwareSMR;
+    uint32_t                     FirmwareS2CR;
+    enum SMMU500FirmwareSlotKind FirmwareKind;
 } SMMU500StreamSlot_t;
+
+// Interrupt coverage mode for fault reporting.
+enum SMMU500InterruptMode {
+    SMMU500InterruptsDisabled = 0, // No interrupts registered; worker polls.
+    SMMU500InterruptsPartial,      // Only some fault sources have interrupts; worker polls.
+    SMMU500InterruptsActive        // Global and all managed context lines wired and enabled.
+};
+
+// Origin of a fault snapshot captured in interrupt context.
+enum SMMU500FaultSource {
+    SMMU500FaultSourceGlobal = 0,
+    SMMU500FaultSourceContext
+};
+
+// Raw fault registers captured by the ISR before W1C acknowledgement.
+typedef struct SMMU500CapturedFault {
+    enum SMMU500FaultSource Source;
+    uint32_t                Bank;
+    uint32_t                Status;
+    uint32_t                Syndrome;
+    uint32_t                ExtraSyndrome;
+    uint32_t                StreamID;
+    uint64_t                Address;
+    bool                    Write;
+} SMMU500CapturedFault_t;
+
+// One deduplicated interrupt registration covering global, config, and/or banks.
+typedef struct SMMU500InterruptEntry {
+    SMMU500Unit_t* Unit;
+    uint32_t       Line;
+    uint32_t       Flags;
+    uuid_t         Handle;
+    bool           GlobalFault;
+    bool           ConfigFault;
+    uint64_t       ContextMask[2];
+} SMMU500InterruptEntry_t;
 
 /**
  * @brief Full driver state for one MMU-500 controller unit.
@@ -98,12 +189,13 @@ typedef struct SMMU500StreamSlot {
  * control memory pool, and keeps the firmware Description next to it.
  * Hardware geometry fields (PageShift through OutputEncoding) are populated
  * once during probing in SMMU500UnitCreate and stay constant.
- * SyncsSubmitted and SyncsCompleted serialize global TLB sync tickets so every
- * caller can tell whether its saved ticket has already drained.
+ * FaultLock serializes fault status reads/writes and PendingFaults between
+ * interrupt handlers and thread-context checks/polls.
  */
 struct SMMU500Unit {
     DMAIOMMUUnitBase_t             Base;            // Shared IOMMU unit lifecycle and control memory pool.
     ArmSMMUDescription_t           Description;     // Firmware description (register window, interrupts, coherency).
+    enum SMMU500StartMode          StartMode;       // Reset-all or firmware-state-preserving startup.
     enum SMMU500StartProgress      StartProgress;   // Furthest point reached during hardware startup.
     enum SMMU500CloseProgress      CloseProgress;   // Next shutdown step to run or resume on retry.
     uint32_t                       CloseIndex;      // Next slot or bank index during resumable close.
@@ -111,11 +203,17 @@ struct SMMU500Unit {
     uint32_t                       ContextBase;     // Byte offset from RegisterBase to context bank 0.
     uint32_t                       ContextCount;    // Total hardware context banks reported by IDR1.
     uint32_t                       Stage2Count;     // Dedicated stage-2 bank count reported by IDR1.
-    uint32_t                       SlotCount;       // Total stream match slots reported by IDR0.
-    uint32_t                       SIDMask;         // Bitmask of usable Stream ID bits from IDR0.
+    uint32_t                       HardwareSlotCount; // Raw NUMSMRG reported by IDR0 before clamping.
+    uint32_t                       SlotCount;       // Usable stream match slots (clamped to 128).
+    uint32_t                       SIDBits;         // Raw NUMSIDB reported by IDR0.
+    uint32_t                       SIDMask;         // Bitmask of usable Stream ID bits.
+    enum SMMU500StreamIdFormat     StreamIdFormat;  // Standard 15-bit or extended 16-bit EXIDS mode.
+    uint32_t                       Errata;          // Active SMMU500_ERRATUM_* bitmask.
     uint32_t                       Revision;        // Architecture/minor revision byte from IDR7.
     uint32_t                       InputBits;       // Maximum device address width in bits (32..48).
     uint32_t                       OutputEncoding;  // Encoded physical address width written into VTCR.
+    uint32_t                       TestSlot;        // Slot index used by __CheckSIDBits, or UINT32_MAX if none.
+    uint64_t                       UsedVMIDs[SMMU500_VMID_COUNT / 64U]; // Allocated 8-bit VMIDs (bit 0 reserved).
     SMMU500Context_t*              Contexts;        // Array of ContextCount bank tracking records.
     SMMU500StreamSlot_t*           Slots;           // Array of SlotCount stream slot tracking records.
     DMAIOMMUPageTableConfig_t      Stage2;          // Hooks, format and limits for the shared page table builder.
@@ -123,6 +221,19 @@ struct SMMU500Unit {
     uint64_t                       SyncsCompleted;  // Monotonic count of TLBGSYNC requests observed idle.
     SMMU500Sync_t                  StartupSync;     // Saved TLB sync state used at the end of startup.
     SMMU500Sync_t                  ShutdownSync;    // Saved TLB sync state used during hardware shutdown.
+    Spinlock_t                     FaultLock;       // Protects fault status registers, ManagedBanks, and PendingFaults.
+    SMMU500FaultNotifyFn           FaultNotify;     // Optional ISR notification callback.
+    void*                          FaultNotifyContext; // Argument passed to FaultNotify.
+    enum SMMU500InterruptMode      InterruptMode;   // Interrupt registration coverage mode.
+    uint32_t                       InterruptCount;  // Number of deduplicated entries in Interrupts.
+    uint32_t                       GlobalIrqBits;   // GFIE/GCFGFIE bits enabled in sCR0 by Vali.
+    uint64_t                       ContextIrqMask[2]; // Banks with a registered context interrupt.
+    uint64_t                       ManagedBanks[2]; // Active Vali-owned context banks polled by ISRs.
+    SMMU500InterruptEntry_t        Interrupts[SMMU500_MAX_INTERRUPTS];
+    SMMU500CapturedFault_t         PendingFaults[SMMU500_PENDING_FAULT_CAPACITY];
+    uint32_t                       PendingHead;     // Index of oldest captured fault.
+    uint32_t                       PendingCount;    // Number of captured faults queued.
+    bool                           PendingOverflow; // True if ISR dropped faults because the ring was full.
 };
 
 /**
@@ -178,6 +289,7 @@ struct SMMU500Space {
     element_t                   Link;            // Entry in Base.Spaces list.
     SMMU500Unit_t*              Unit;            // Parent MMU-500 unit.
     uint32_t                    Bank;            // Assigned hardware context bank index.
+    uint32_t                    VMID;            // Assigned nonzero 8-bit VMID.
     DMAIOMMUPageTable_t         Table;           // Stage-2 page table for this space.
     SMMU500Connection_t*        Connection;      // Active Stream ID connection, or NULL while none exists.
     enum SMMU500ContextProgress ContextProgress; // Current enable/disable state of Bank.
@@ -185,18 +297,20 @@ struct SMMU500Space {
 };
 
 /**
- * @brief Derives the nonzero VMID tagging TLB entries for a space.
+ * @brief Returns the nonzero VMID tagging TLB entries for a space.
  *
- * VMID 0 is reserved by the driver, so each space uses its bank index plus 1.
+ * VMID 0 is reserved by the driver. In reset-all mode this is always
+ * Bank + 1. In preserve-firmware mode it is allocated from free VMIDs in
+ * [1, 255] so it never collides with firmware context banks.
  *
  * @param space Space whose VMID is needed.
- * @return Nonzero VMID value in [1, ContextCount].
+ * @return Nonzero VMID value in [1, 255].
  */
 static inline uint32_t
 __SMMU500SpaceVMID(
     _In_ const SMMU500Space_t* space)
 {
-    return space->Bank + 1U;
+    return space->VMID;
 }
 
 /**
@@ -422,6 +536,53 @@ KERNELABI oserr_t KERNELAPI
 SMMU500SlotSetFault(
     _In_ SMMU500Unit_t* unit,
     _In_ uint32_t       slot);
+
+/**
+ * @brief Disables global fault interrupts in sCR0 so a failed unit stops firing.
+ *
+ * Hold FaultLock or ensure no ISR is racing with the caller.
+ *
+ * @param unit MMU-500 unit whose global fault interrupt bits should be cleared.
+ */
+KERNELABI void KERNELAPI
+SMMU500FaultDisableGlobalInterrupts(
+    _In_ SMMU500Unit_t* unit);
+
+/**
+ * @brief Registers deduplicated fault interrupts for global, config, and
+ *        non-firmware context banks.
+ *
+ * Hold the unit mutex. Sets unit->InterruptMode, GlobalIrqBits, and
+ * ContextIrqMask according to which lines succeeded.
+ *
+ * @param unit MMU-500 unit to configure.
+ */
+KERNELABI void KERNELAPI
+SMMU500FaultRegisterInterrupts(
+    _In_ SMMU500Unit_t* unit);
+
+/**
+ * @brief Unregisters all fault interrupts previously registered for unit.
+ *
+ * @param unit MMU-500 unit to clean up.
+ */
+KERNELABI void KERNELAPI
+SMMU500FaultUnregisterInterrupts(
+    _In_ SMMU500Unit_t* unit);
+
+/**
+ * @brief Checks whether a specific context bank has a registered interrupt line.
+ */
+static inline bool
+__SMMU500BankHasInterrupt(
+    _In_ const SMMU500Unit_t* unit,
+    _In_ uint32_t             bank)
+{
+    if (bank >= SMMU500_MAX_RESOURCES) {
+        return false;
+    }
+    return (unit->ContextIrqMask[bank >> 6] & (1ULL << (bank & 63U))) != 0;
+}
 
 /**
  * @brief Connects the hooks of the shared page table builder to this MMU-500 unit.

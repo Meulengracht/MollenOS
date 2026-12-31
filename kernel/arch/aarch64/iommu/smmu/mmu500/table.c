@@ -63,19 +63,61 @@ SMMU500Stage2Initialize(
     unit->Stage2.Flush = NULL;
 }
 
-// Return the lowest hardware context bank index that has no assigned space.
+// Return the lowest hardware context bank index that is free for Vali.
 static oserr_t
 __FindFreeContextBank(
     _In_  SMMU500Unit_t* unit,
     _Out_ uint32_t*      bankOut)
 {
     for (uint32_t bank = 0; bank < unit->ContextCount; bank++) {
-        if (unit->Contexts[bank].Space == NULL) {
+        if (unit->Contexts[bank].State == SMMU500ContextBankFree) {
             *bankOut = bank;
             return OS_EOK;
         }
     }
     return OS_ENOTSUPPORTED;
+}
+
+// Allocate a nonzero 8-bit VMID for bank. Prefers bank + 1 when free, which
+// matches reset-all mode; in preserve-firmware mode falls back to the lowest
+// unused VMID in [1, 255] so firmware VMIDs are never reused.
+static oserr_t
+__AllocateVMID(
+    _In_  SMMU500Unit_t* unit,
+    _In_  uint32_t       bank,
+    _Out_ uint32_t*      vmidOut)
+{
+    uint32_t preferred = bank + 1U;
+
+    if (preferred < SMMU500_VMID_COUNT &&
+        (unit->UsedVMIDs[preferred >> 6] & (1ULL << (preferred & 63U))) == 0) {
+        unit->UsedVMIDs[preferred >> 6] |= 1ULL << (preferred & 63U);
+        *vmidOut = preferred;
+        return OS_EOK;
+    }
+
+    if (unit->StartMode == SMMU500StartResetAll) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    for (uint32_t vmid = 1U; vmid < SMMU500_VMID_COUNT; vmid++) {
+        if ((unit->UsedVMIDs[vmid >> 6] & (1ULL << (vmid & 63U))) == 0) {
+            unit->UsedVMIDs[vmid >> 6] |= 1ULL << (vmid & 63U);
+            *vmidOut = vmid;
+            return OS_EOK;
+        }
+    }
+    return OS_ENOTSUPPORTED;
+}
+
+static void
+__ReleaseVMID(
+    _In_ SMMU500Unit_t* unit,
+    _In_ uint32_t       vmid)
+{
+    if (vmid != 0 && vmid < SMMU500_VMID_COUNT) {
+        unit->UsedVMIDs[vmid >> 6] &= ~(1ULL << (vmid & 63U));
+    }
 }
 
 oserr_t
@@ -86,6 +128,7 @@ SMMU500SpaceCreate(
     SMMU500Unit_t*  unit = unitContext;
     SMMU500Space_t* space;
     uint32_t        bank;
+    uint32_t        vmid;
     oserr_t         status;
 
     if (!DMAIOMMUUnitBaseIsReady(&unit->Base)) {
@@ -100,21 +143,31 @@ SMMU500SpaceCreate(
         return status;
     }
 
+    status = __AllocateVMID(unit, bank, &vmid);
+    if (status != OS_EOK) {
+        WARNING("SMMU500SpaceCreate: no free VMID for bank %u at %llx",
+                bank, unit->Description.RegisterBase);
+        return status;
+    }
+
     space = kmalloc(sizeof(SMMU500Space_t));
     if (space == NULL) {
         ERROR("SMMU500SpaceCreate: allocating space for bank %u at %llx failed",
               bank, unit->Description.RegisterBase);
+        __ReleaseVMID(unit, vmid);
         return OS_EOOM;
     }
 
     memset(space, 0, sizeof(SMMU500Space_t));
     space->Unit = unit;
     space->Bank = bank;
+    space->VMID = vmid;
     ELEMENT_INIT(&space->Link, 0, space);
     
     // Allocate the top-level stage-2 root page before exposing the space.
     status = DMAIOMMUPageTableCreate(&space->Table, &unit->Stage2);
     if (status != OS_EOK) {
+        __ReleaseVMID(unit, vmid);
         kfree(space);
         return status;
     }
@@ -125,9 +178,10 @@ SMMU500SpaceCreate(
         return __TableFailure(unit, "SMMU500SpaceCreate", "space insertion", OS_EUNKNOWN);
     }
     
+    unit->Contexts[bank].State = SMMU500ContextBankAllocated;
     unit->Contexts[bank].Space = space;
     *spaceOut = space;
-    TRACE("SMMU500SpaceCreate: bank %u at %llx", bank, unit->Description.RegisterBase);
+    TRACE("SMMU500SpaceCreate: bank %u VMID %u at %llx", bank, vmid, unit->Description.RegisterBase);
     return OS_EOK;
 }
 
@@ -161,8 +215,11 @@ SMMU500SpaceDestroy(
         return;
     }
 
+    unit->Contexts[space->Bank].State = SMMU500ContextBankFree;
     unit->Contexts[space->Bank].Space = NULL;
-    TRACE("SMMU500SpaceDestroy: bank %u at %llx", space->Bank, unit->Description.RegisterBase);
+    __ReleaseVMID(unit, space->VMID);
+    TRACE("SMMU500SpaceDestroy: bank %u VMID %u at %llx",
+          space->Bank, space->VMID, unit->Description.RegisterBase);
     kfree(space);
 }
 

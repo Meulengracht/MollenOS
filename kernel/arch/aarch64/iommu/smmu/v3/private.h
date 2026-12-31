@@ -142,6 +142,23 @@ _Static_assert(sizeof(SMMUv3StreamTable_t) % SPARSE_ARRAY_ALIGNMENT == 0,
 _Static_assert(sizeof(SMMUv3StreamTable_t) * SMMUV3_STREAM_RECORDS_PER_LEAF <= 4096U,
                "a leaf of SMMUv3StreamTable_t records must fit in 4 KiB");
 
+// Interrupt mode for an SMMUv3 unit.
+enum SMMUv3InterruptMode {
+    SMMUv3InterruptsDisabled = 0,
+    SMMUv3InterruptsPartial,
+    SMMUv3InterruptsActive
+};
+
+// One deduplicated wired interrupt line registered for an SMMUv3 unit.
+typedef struct SMMUv3InterruptEntry {
+    SMMUv3Unit_t* Unit;
+    uint32_t      Line;
+    uint32_t      Flags;
+    uuid_t        Handle;
+    bool          EventQueue;
+    bool          GlobalError;
+} SMMUv3InterruptEntry_t;
+
 /**
  * @brief Complete software and hardware state for one SMMUv3 controller.
  *
@@ -185,6 +202,12 @@ struct SMMUv3Unit {
     uint32_t                  EventConsumer;
     SMMUv3CommandBatch_t      StartupBatch;
     SMMUv3CommandBatch_t      ShutdownBatch;
+    SMMUv3FaultNotifyFn       FaultNotify;
+    void*                     FaultNotifyContext;
+    SMMUv3InterruptEntry_t    Interrupts[2];
+    uint32_t                  InterruptCount;
+    uint32_t                  IrqControl;
+    _Atomic(enum SMMUv3InterruptMode) InterruptMode;
 };
 
 typedef struct SMMUv3Connection SMMUv3Connection_t;
@@ -326,6 +349,24 @@ SMMUv3FaultDrain(
     _Out_ DMAIOMMUFault_t* faults,
     _In_  uint32_t         capacity,
     _Out_ uint32_t*        countOut);
+
+/**
+ * @brief Registers deduplicated EventQ and GError interrupts for unit.
+ *
+ * Sets unit->IrqControl and unit->InterruptMode based on which lines
+ * registered. Does not write IRQ_CTRL. Hold the unit mutex.
+ */
+KERNELABI void KERNELAPI
+SMMUv3FaultRegisterInterrupts(
+    _In_ SMMUv3Unit_t* unit);
+
+/**
+ * @brief Unregisters any fault interrupts registered for unit and clears
+ * interrupt state. Hold the unit mutex.
+ */
+KERNELABI void KERNELAPI
+SMMUv3FaultUnregisterInterrupts(
+    _In_ SMMUv3Unit_t* unit);
 
 /**
  * @brief Connects the hooks of the shared page table builder to this SMMUv3 unit.

@@ -552,7 +552,28 @@ __EnableHardware(
         // would keep CR0ACK from matching CR0.
         control |= SMMUV3_CR0_ATS_CHECK;
     }
-    return __WriteControl(unit, control, SMMUv3TranslationEnableIssued, deadline);
+    status = __WriteControl(unit, control, SMMUv3TranslationEnableIssued, deadline);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    SMMUv3FaultRegisterInterrupts(unit);
+    if (unit->IrqControl != 0) {
+        __SMMUv3Write32(unit->Base.Registers, SMMUV3_IRQ_CTRL, unit->IrqControl);
+        status = __WaitRegister(unit, SMMUV3_IRQ_CTRLACK, UINT32_MAX, unit->IrqControl, deadline);
+        if (status != OS_EOK) {
+            if (DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
+                SMMUv3FaultUnregisterInterrupts(unit);
+                return status;
+            }
+            WARNING("__EnableHardware: IRQ_CTRL handshake failed at %llx (%u), falling back to polling",
+                    unit->Description.RegisterBase, status);
+            __SMMUv3Write32(unit->Base.Registers, SMMUV3_IRQ_CTRL, 0);
+            __SMMUv3Barrier();
+            SMMUv3FaultUnregisterInterrupts(unit);
+        }
+    }
+    return OS_EOK;
 }
 
 // Run the full hardware bring-up sequence: disable old state, write table and
@@ -643,6 +664,34 @@ SMMUv3UnitStart(
     return DMAIOMMUUnitBaseStart(&unit->Base, __StartLocked, unit);
 }
 
+oserr_t
+SMMUv3UnitConfigureInterrupts(
+    _In_     SMMUv3Unit_t*       unit,
+    _In_Opt_ SMMUv3FaultNotifyFn notify,
+    _In_Opt_ void*               context)
+{
+    if (unit == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    if (atomic_load(&unit->Base.State) != DMAIOMMUUnitBaseProbed) {
+        DMAIOMMUUnitUnlock(unit->Base.Backend);
+        return OS_EBUSY;
+    }
+    unit->FaultNotify = notify;
+    unit->FaultNotifyContext = context;
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    return OS_EOK;
+}
+
+bool
+SMMUv3UnitUsesInterrupts(
+    _In_ SMMUv3Unit_t* unit)
+{
+    return unit != NULL && atomic_load(&unit->InterruptMode) == SMMUv3InterruptsActive;
+}
+
 DMAIOMMUUnit_t*
 SMMUv3UnitGetBackend(
     _In_ SMMUv3Unit_t* unit)
@@ -708,10 +757,14 @@ __FinishStartupWrites(
     }
 
     if (unit->StartProgress >= SMMUv3IrqDisableIssued) {
+        if (unit->IrqControl != 0) {
+            __SMMUv3Write32(unit->Base.Registers, SMMUV3_IRQ_CTRL, 0);
+        }
         status = __WaitRegister(unit, SMMUV3_IRQ_CTRLACK, UINT32_MAX, 0, deadline);
         if (status != OS_EOK) {
             return status;
         }
+        SMMUv3FaultUnregisterInterrupts(unit);
     }
 
     if (unit->StartProgress >= SMMUv3DisableIssued) {

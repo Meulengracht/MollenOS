@@ -77,8 +77,8 @@ __CheckCapabilities(
         return OS_ENOTSUPPORTED;
     }
 
-    if ((idr0 & SMMU500_IDR0_EXTENDED) != 0) {
-        ERROR("__CheckCapabilities: extended stream IDs and VMIDs are not supported at %llx",
+    if ((idr0 & SMMU500_IDR0_EXVMIDS) != 0) {
+        ERROR("__CheckCapabilities: extended VMIDs are not supported at %llx",
               unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
@@ -99,6 +99,16 @@ __CheckCapabilities(
         ERROR("__CheckCapabilities: unsupported revision %x at %llx",
               unit->Revision, unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
+    }
+
+    // Record silicon revision errata workarounds applied during startup and
+    // context bank programming.
+    unit->Errata = SMMU500_ERRATUM_TLBI_BARRIER;
+    if (unit->Revision >= 0x20U) {
+        unit->Errata |= SMMU500_ERRATUM_CACHE_LOCK;
+    }
+    if (unit->Revision <= 0x24U) {
+        unit->Errata |= SMMU500_ERRATUM_DISABLE_CPRE;
     }
 
     if ((idr0 & SMMU500_IDR0_CTTW) == 0) {
@@ -133,18 +143,27 @@ __ReadHardwareLayout(
     unit->ContextBase = 1U << (unit->PageShift + pageIndex + 1U);
     unit->ContextCount = idr1 & 255U;          // IDR1.NUMCB [7:0].
     unit->Stage2Count = (idr1 >> 16) & 255U;   // IDR1.NUMS2CB [23:16].
-    unit->SlotCount = idr0 & 255U;             // IDR0.NUMSMRG [7:0].
+    unit->HardwareSlotCount = idr0 & 255U;     // IDR0.NUMSMRG [7:0].
+    unit->SlotCount = unit->HardwareSlotCount;
 
     // NUMS2CB counts dedicated stage-2 banks. When zero, all general context
     // banks still support stage 2. Dedicated banks sit at the lowest indices
     // and are picked first by __FindFreeContextBank.
     if (unit->ContextCount == 0 || unit->ContextCount > SMMU500_MAX_RESOURCES ||
-        unit->Stage2Count > unit->ContextCount || unit->SlotCount == 0 ||
-        unit->SlotCount > SMMU500_MAX_RESOURCES) {
+        unit->Stage2Count > unit->ContextCount || unit->HardwareSlotCount == 0) {
         ERROR("__ReadHardwareLayout: unsupported counts at %llx: %u context banks, "
               "%u dedicated stage-2 banks, %u stream slots",
-              unit->Description.RegisterBase, unit->ContextCount, unit->Stage2Count, unit->SlotCount);
+              unit->Description.RegisterBase, unit->ContextCount, unit->Stage2Count, unit->HardwareSlotCount);
         return OS_ENOTSUPPORTED;
+    }
+
+    // Qualcomm hypervisors may expose >128 stream match slots without trapping
+    // slots above 127 reliably. Clamp SlotCount to the architected 128 slots.
+    if (unit->SlotCount > SMMU500_MAX_RESOURCES) {
+        unit->SlotCount = SMMU500_MAX_RESOURCES;
+        unit->Errata |= SMMU500_ERRATUM_SMRG_LIMIT_128;
+        WARNING("__ReadHardwareLayout: clamping %u stream slots to %u at %llx",
+                unit->HardwareSlotCount, unit->SlotCount, unit->Description.RegisterBase);
     }
 
     // Ensure the firmware MMIO length covers both the global region (ContextBase
@@ -159,7 +178,18 @@ __ReadHardwareLayout(
         return OS_ENOTSUPPORTED;
     }
 
-    unit->SIDMask = (1U << sidBits) - 1U;
+    unit->SIDBits = sidBits;
+    if ((idr0 & SMMU500_IDR0_EXIDS) != 0) {
+        unit->StreamIdFormat = SMMU500StreamIdExtended;
+        unit->SIDMask = SMMU500_SMR_EXID_ID_MASK;
+    } else {
+        if (sidBits == 0) {
+            ERROR("__ReadHardwareLayout: zero SID width at %llx", unit->Description.RegisterBase);
+            return OS_ENOTSUPPORTED;
+        }
+        unit->StreamIdFormat = SMMU500StreamIdStandard;
+        unit->SIDMask = (1U << sidBits) - 1U;
+    }
     unit->InputBits = addressBits[input];
     unit->OutputEncoding = output;
 
@@ -283,6 +313,10 @@ SMMU500UnitCreate(
     }
 
     memset(unit, 0, sizeof(SMMU500Unit_t));
+    SpinlockConstruct(&unit->FaultLock);
+    // Reserve VMID 0 so zeroed hardware entries never match a live space.
+    unit->UsedVMIDs[0] = 1ULL;
+    unit->StartMode = SMMU500StartResetAll;
 
     // Map MMIO registers and connect shared stage-2 hooks before probing.
     unit->Description = *description;
@@ -340,9 +374,56 @@ SMMU500UnitCreate(
     return OS_EOK;
 }
 
-// Configure CR0 so all unmatched streams fault, global faults are recorded, and
-// each context bank keeps private VMIDs. CLIENTPD stays 0 because setting it
-// lets all DMA bypass translation and fault routes.
+oserr_t
+SMMU500UnitSetStartMode(
+    _In_ SMMU500Unit_t*        unit,
+    _In_ enum SMMU500StartMode mode)
+{
+    if (unit == NULL || (mode != SMMU500StartResetAll && mode != SMMU500StartPreserveFirmware)) {
+        return OS_EINVALPARAMS;
+    }
+
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    if (atomic_load(&unit->Base.State) != DMAIOMMUUnitBaseProbed) {
+        DMAIOMMUUnitUnlock(unit->Base.Backend);
+        return OS_EBUSY;
+    }
+    unit->StartMode = mode;
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    return OS_EOK;
+}
+
+oserr_t
+SMMU500UnitConfigureInterrupts(
+    _In_     SMMU500Unit_t*       unit,
+    _In_Opt_ SMMU500FaultNotifyFn notify,
+    _In_Opt_ void*                context)
+{
+    if (unit == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    if (atomic_load(&unit->Base.State) != DMAIOMMUUnitBaseProbed) {
+        DMAIOMMUUnitUnlock(unit->Base.Backend);
+        return OS_EBUSY;
+    }
+    unit->FaultNotify = notify;
+    unit->FaultNotifyContext = context;
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    return OS_EOK;
+}
+
+bool
+SMMU500UnitUsesInterrupts(
+    _In_ SMMU500Unit_t* unit)
+{
+    return unit != NULL && unit->InterruptMode == SMMU500InterruptsActive;
+}
+
+// Configure CR0 for reset-all startup: unmatched streams fault, global faults
+// are recorded (plus GFIE/GCFGFIE when registered), EXIDENABLE matches the
+// probed Stream ID format, and each context bank keeps private VMIDs.
 static oserr_t
 __WriteFaultingControls(
     _In_ SMMU500Unit_t* unit)
@@ -350,27 +431,202 @@ __WriteFaultingControls(
     uint32_t control = __SMMU500Read32(unit->Base.Registers, SMMU500_CR0);
 
     control = (control & ~SMMU500_CR0_FIELDS) | SMMU500_CR0_FAULTS |
-              SMMU500_CR0_UNMATCHED_FAULT | SMMU500_CR0_PRIVATE_VMID;
+              SMMU500_CR0_UNMATCHED_FAULT | SMMU500_CR0_PRIVATE_VMID |
+              unit->GlobalIrqBits;
+    if (unit->StreamIdFormat == SMMU500StreamIdExtended) {
+        control |= SMMU500_CR0_EXIDENABLE;
+    }
     return SMMU500WriteChecked(unit, SMMU500_CR0, control, SMMU500_CR0_FIELDS);
+}
+
+// Configure CR0 in preserve-firmware mode: keep firmware EXIDENABLE, USFCFG,
+// BSU, and other bits intact while clearing CLIENTPD and enabling global fault
+// recording and any registered global fault interrupts.
+static oserr_t
+__WritePreservedControls(
+    _In_ SMMU500Unit_t* unit)
+{
+    uint32_t mask = SMMU500_CR0_CLIENTPD | SMMU500_CR0_FAULTS | unit->GlobalIrqBits;
+    uint32_t control = __SMMU500Read32(unit->Base.Registers, SMMU500_CR0);
+
+    control = (control & ~SMMU500_CR0_CLIENTPD) | SMMU500_CR0_FAULTS | unit->GlobalIrqBits;
+    return SMMU500WriteChecked(unit, SMMU500_CR0, control, mask);
 }
 
 // Clear MMU-500 cache bypass bits in ACR so table walks and TLBs cache
 // normally. Hardware from r2p0 onward also has a cache lock bit to clear.
+// In preserve-firmware mode, log a warning if Secure world locked ACR instead
+// of failing the unit.
 static oserr_t
 __ClearCacheControls(
     _In_ SMMU500Unit_t* unit)
 {
     uint32_t mask = SMMU500_ACR_BYPASS_CACHE;
     uint32_t control;
+    uint32_t desired;
 
-    if (unit->Revision >= 0x20U) {
+    if ((unit->Errata & SMMU500_ERRATUM_CACHE_LOCK) != 0) {
         mask |= SMMU500_ACR_CACHE_LOCK;
     }
     control = __SMMU500Read32(unit->Base.Registers, SMMU500_ACR);
-    return SMMU500WriteChecked(unit, SMMU500_ACR, control & ~mask, mask);
+    desired = control & ~mask;
+
+    if (unit->StartMode == SMMU500StartPreserveFirmware) {
+        uint32_t observed;
+
+        __SMMU500Write32(unit->Base.Registers, SMMU500_ACR, desired);
+        __SMMU500Barrier();
+        observed = __SMMU500Read32(unit->Base.Registers, SMMU500_ACR);
+        if ((observed & mask) != (desired & mask)) {
+            WARNING("__ClearCacheControls: ACR at %llx kept locked bits (expected %x, mask %x, read %x)",
+                    unit->Description.RegisterBase, desired, mask, observed);
+        }
+        return SMMU500FaultCheck(unit);
+    }
+    return SMMU500WriteChecked(unit, SMMU500_ACR, desired, mask);
 }
 
-// Put every hardware stream slot into fault mode and clear its match mask.
+// Inspect firmware-configured SMR/S2CR slots and context banks before touching
+// any register. Reconciles StreamIdFormat with firmware's sCR0.EXIDENABLE,
+// marks active slots and banks as firmware-owned, records firmware VMIDs to
+// prevent collisions, and classifies each firmware slot as untranslated or
+// translating.
+static oserr_t
+__ScanFirmwareState(
+    _In_ SMMU500Unit_t* unit)
+{
+    uint32_t page1 = __SMMU500GlobalPage1Offset(unit);
+    uint32_t control = __SMMU500Read32(unit->Base.Registers, SMMU500_CR0);
+    uint32_t idr0 = __SMMU500Read32(unit->Base.Registers, SMMU500_IDR0);
+    uint32_t firmwareSlots = 0;
+    uint32_t firmwareBanks = 0;
+
+    if ((control & SMMU500_CR0_EXIDENABLE) != 0) {
+        if ((idr0 & SMMU500_IDR0_EXIDS) == 0) {
+            ERROR("__ScanFirmwareState: EXIDENABLE set without IDR0.EXIDS at %llx",
+                  unit->Description.RegisterBase);
+            return OS_ENOTSUPPORTED;
+        }
+        unit->StreamIdFormat = SMMU500StreamIdExtended;
+        unit->SIDMask = SMMU500_SMR_EXID_ID_MASK;
+    } else {
+        if (unit->SIDBits == 0) {
+            ERROR("__ScanFirmwareState: standard SID mode with zero SID width at %llx",
+                  unit->Description.RegisterBase);
+            return OS_ENOTSUPPORTED;
+        }
+        unit->StreamIdFormat = SMMU500StreamIdStandard;
+        unit->SIDMask = (1U << unit->SIDBits) - 1U;
+    }
+
+    unit->TestSlot = UINT32_MAX;
+    for (uint32_t slot = 0; slot < unit->SlotCount; slot++) {
+        SMMU500StreamSlot_t* record = &unit->Slots[slot];
+        uint32_t             smr = __SMMU500Read32(unit->Base.Registers, SMMU500_SMR(slot));
+        uint32_t             s2cr = __SMMU500Read32(unit->Base.Registers, SMMU500_S2CR(slot));
+        bool                 valid;
+
+        memset(record, 0, sizeof(*record));
+        valid = unit->StreamIdFormat == SMMU500StreamIdExtended
+            ? (s2cr & SMMU500_S2CR_EXIDVALID) != 0
+            : (smr & SMMU500_SMR_VALID) != 0;
+
+        if (!valid) {
+            record->State = SMMU500SlotFree;
+            if (unit->TestSlot == UINT32_MAX) {
+                unit->TestSlot = slot;
+            }
+            continue;
+        }
+
+        record->State = SMMU500SlotFirmware;
+        record->FirmwareSMR = smr;
+        record->FirmwareS2CR = s2cr;
+        if (unit->StreamIdFormat == SMMU500StreamIdExtended) {
+            record->FirmwareSID = smr & SMMU500_SMR_EXID_ID_MASK;
+            record->FirmwareMask = (smr >> SMMU500_SMR_MASK_SHIFT) & SMMU500_SMR_EXID_ID_MASK;
+        } else {
+            record->FirmwareSID = smr & SMMU500_SMR_ID_MASK;
+            record->FirmwareMask = (smr >> SMMU500_SMR_MASK_SHIFT) & SMMU500_SMR_ID_MASK;
+        }
+
+        if ((s2cr & SMMU500_S2CR_TYPE_MASK) == SMMU500_S2CR_TYPE_TRANSLATE) {
+            uint32_t bank = s2cr & SMMU500_S2CR_BANK_MASK;
+
+            if (bank < unit->ContextCount) {
+                unit->Contexts[bank].State = SMMU500ContextBankFirmware;
+            }
+        }
+        firmwareSlots++;
+    }
+
+    for (uint32_t bank = 0; bank < unit->ContextCount; bank++) {
+        uint32_t bankOffset = __SMMU500ContextBankOffset(unit, bank);
+        uint32_t sctlr = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_SCTLR);
+        uint32_t cbar;
+        uint32_t vmid;
+
+        if (unit->Contexts[bank].State != SMMU500ContextBankFirmware &&
+            (sctlr & SMMU500_SCTLR_ENABLE) != 0) {
+            unit->Contexts[bank].State = SMMU500ContextBankFirmware;
+        }
+
+        if (unit->Contexts[bank].State != SMMU500ContextBankFirmware) {
+            continue;
+        }
+
+        cbar = __SMMU500Read32(unit->Base.Registers, page1 + SMMU500_CBAR(bank));
+        vmid = cbar & SMMU500_CBAR_VMID_MASK;
+        unit->Contexts[bank].FirmwareVMID = vmid;
+        if (vmid != 0 && vmid < SMMU500_VMID_COUNT) {
+            unit->UsedVMIDs[vmid >> 6] |= 1ULL << (vmid & 63U);
+        }
+        firmwareBanks++;
+    }
+
+    for (uint32_t slot = 0; slot < unit->SlotCount; slot++) {
+        SMMU500StreamSlot_t* record = &unit->Slots[slot];
+        uint32_t             type;
+        uint32_t             bank;
+        uint32_t             cbar;
+        uint32_t             sctlr;
+
+        if (record->State != SMMU500SlotFirmware) {
+            continue;
+        }
+
+        type = record->FirmwareS2CR & SMMU500_S2CR_TYPE_MASK;
+        if (type != SMMU500_S2CR_TYPE_TRANSLATE) {
+            record->FirmwareKind = SMMU500FirmwareSlotUntranslated;
+            continue;
+        }
+
+        bank = record->FirmwareS2CR & SMMU500_S2CR_BANK_MASK;
+        if (bank >= unit->ContextCount) {
+            record->FirmwareKind = SMMU500FirmwareSlotTranslating;
+            continue;
+        }
+
+        cbar = __SMMU500Read32(unit->Base.Registers, page1 + SMMU500_CBAR(bank));
+        sctlr = __SMMU500Read32(unit->Base.Registers,
+                                __SMMU500ContextBankOffset(unit, bank) + SMMU500_CB_SCTLR);
+        if ((sctlr & SMMU500_SCTLR_ENABLE) != 0 ||
+            (cbar & SMMU500_CBAR_TYPE_MASK) == SMMU500_CBAR_TYPE_S1_S2_FAULT) {
+            record->FirmwareKind = SMMU500FirmwareSlotTranslating;
+        } else {
+            record->FirmwareKind = SMMU500FirmwareSlotUntranslated;
+        }
+    }
+
+    (void)firmwareSlots;
+    (void)firmwareBanks;
+    DEBUG("__ScanFirmwareState: unit %llx preserving %u firmware slots and %u firmware banks (format %u)",
+          unit->Description.RegisterBase, firmwareSlots, firmwareBanks, (uint32_t)unit->StreamIdFormat);
+    return OS_EOK;
+}
+
+// Put unused hardware stream slots into fault mode and clear their match masks.
+// In preserve-firmware mode, firmware slots stay untouched.
 static oserr_t
 __ResetSlots(
     _In_ SMMU500Unit_t*            unit,
@@ -378,6 +634,11 @@ __ResetSlots(
 {
     for (uint32_t index = 0; index < unit->SlotCount; index++) {
         oserr_t status;
+
+        if (unit->StartMode == SMMU500StartPreserveFirmware &&
+            unit->Slots[index].State == SMMU500SlotFirmware) {
+            continue;
+        }
 
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ResetSlots: unit %llx timed out at slot %u of %u",
@@ -393,20 +654,29 @@ __ResetSlots(
     return OS_EOK;
 }
 
-// Test that SMR(0) accepts every bit in SIDMask while VALID is 0 and S2CR(0)
+// Test that TestSlot accepts every bit in SIDMask while inactive and its S2CR
 // is already set to fault. Any SID bit that hardware drops cannot be matched
-// safely later. Restore SMR(0) to 0 afterward.
+// safely later. Restore the slot SMR to 0 afterward.
 static oserr_t
 __CheckSIDBits(
     _In_ SMMU500Unit_t* unit)
 {
+    uint32_t smrMask = unit->StreamIdFormat == SMMU500StreamIdExtended
+        ? SMMU500_SMR_EXID_FIELDS
+        : SMMU500_SMR_FIELDS;
     uint32_t readBack;
 
-    __SMMU500Write32(unit->Base.Registers, SMMU500_SMR(0), unit->SIDMask);
+    if (unit->TestSlot == UINT32_MAX) {
+        WARNING("__CheckSIDBits: no free slot available at %llx, skipping SID width test",
+                unit->Description.RegisterBase);
+        return OS_EOK;
+    }
+
+    __SMMU500Write32(unit->Base.Registers, SMMU500_SMR(unit->TestSlot), unit->SIDMask);
     __SMMU500Barrier();
 
-    readBack = __SMMU500Read32(unit->Base.Registers, SMMU500_SMR(0));
-    if ((readBack & SMMU500_SMR_FIELDS) != unit->SIDMask) {
+    readBack = __SMMU500Read32(unit->Base.Registers, SMMU500_SMR(unit->TestSlot));
+    if ((readBack & smrMask) != unit->SIDMask) {
         ERROR("__CheckSIDBits: SID field rejected at %llx: expected %x, read %x",
               unit->Description.RegisterBase, unit->SIDMask, readBack);
         DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
@@ -414,13 +684,15 @@ __CheckSIDBits(
     }
     return SMMU500WriteChecked(
         unit,
-        SMMU500_SMR(0),
+        SMMU500_SMR(unit->TestSlot),
         0,
-        SMMU500_SMR_FIELDS
+        smrMask
     );
 }
 
-// Disable every context bank and turn off speculative page-table prefetch.
+// Disable unused context banks and turn off speculative page-table prefetch.
+// In preserve-firmware mode, firmware banks stay untouched and ACTLR lock
+// rejections only warn.
 static oserr_t
 __ResetContextBanks(
     _In_ SMMU500Unit_t*            unit,
@@ -428,9 +700,15 @@ __ResetContextBanks(
 {
     uint32_t bankOffset;
     uint32_t control;
+    uint32_t desired;
     oserr_t  status;
 
     for (uint32_t index = 0; index < unit->ContextCount; index++) {
+        if (unit->StartMode == SMMU500StartPreserveFirmware &&
+            unit->Contexts[index].State == SMMU500ContextBankFirmware) {
+            continue;
+        }
+
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ResetContextBanks: unit %llx timed out at bank %u of %u",
                     unit->Description.RegisterBase, index, unit->ContextCount);
@@ -449,25 +727,34 @@ __ResetContextBanks(
         }
 
         control = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_ACTLR);
-        status = SMMU500WriteChecked(
-            unit,
-            bankOffset + SMMU500_CB_ACTLR,
-            control & ~SMMU500_ACTLR_PREFETCH,
-            SMMU500_ACTLR_PREFETCH
-        );
-        if (status != OS_EOK) {
-            return status;
+        desired = control & ~SMMU500_ACTLR_PREFETCH;
+        if (unit->StartMode == SMMU500StartPreserveFirmware) {
+            uint32_t observed;
+
+            __SMMU500Write32(unit->Base.Registers, bankOffset + SMMU500_CB_ACTLR, desired);
+            __SMMU500Barrier();
+            observed = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_ACTLR);
+            if ((observed & SMMU500_ACTLR_PREFETCH) != 0) {
+                WARNING("__ResetContextBanks: bank %u ACTLR.CPRE remained set at %llx (read %x)",
+                        index, unit->Description.RegisterBase, observed);
+            }
+        } else {
+            status = SMMU500WriteChecked(
+                unit,
+                bankOffset + SMMU500_CB_ACTLR,
+                desired,
+                SMMU500_ACTLR_PREFETCH
+            );
+            if (status != OS_EOK) {
+                return status;
+            }
         }
     }
     return OS_EOK;
 }
 
-// Reset hardware into a clean faulting baseline before marking the unit Ready.
-// Order matters: drain any firmware TLB sync and check old faults first so no
-// stalled transfer survives bank reconfiguration, configure CR0 and ACR before
-// resetting all stream slots to fault, verify writable SID mask bits on slot 0,
-// turn off all context banks, check again for any init-time unit failures,
-// and finish with a full TLB sync.
+// Reset hardware into a clean baseline (or preserve firmware entries) before
+// marking the unit Ready.
 static oserr_t
 __StartHardware(
     _In_ SMMU500Unit_t*            unit,
@@ -485,44 +772,70 @@ __StartHardware(
         return OS_ETIMEOUT;
     }
 
-    unit->StartProgress = SMMU500Initializing;
-
-    // Check for unit failures left by firmware before changing any bank
-    // rules, so no stalled transfer survives bank reconfiguration. Device
-    // faults left by firmware stay latched and the first Poll returns them.
-    status = SMMU500FaultCheckAll(unit);
-    if (status != OS_EOK) {
-        return status;
+    if (unit->StartMode == SMMU500StartPreserveFirmware) {
+        status = __ScanFirmwareState(unit);
+        if (status != OS_EOK) {
+            return status;
+        }
+        status = SMMU500FaultCheck(unit);
+        if (status != OS_EOK) {
+            return status;
+        }
+    } else {
+        unit->TestSlot = unit->SlotCount != 0 ? 0 : UINT32_MAX;
     }
 
-    status = __WriteFaultingControls(unit);
+    unit->StartProgress = SMMU500Initializing;
+
+    // In reset-all mode, check all banks for firmware failures before changing
+    // bank rules. Preserve mode checked GFSR above and leaves firmware banks alone.
+    if (unit->StartMode == SMMU500StartResetAll) {
+        status = SMMU500FaultCheckAll(unit);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    SMMU500FaultRegisterInterrupts(unit);
+
+    if (unit->StartMode == SMMU500StartPreserveFirmware) {
+        status = __WritePreservedControls(unit);
+    } else {
+        status = __WriteFaultingControls(unit);
+    }
     if (status != OS_EOK) {
+        SMMU500FaultUnregisterInterrupts(unit);
         return status;
     }
 
     status = __ClearCacheControls(unit);
     if (status != OS_EOK) {
+        SMMU500FaultUnregisterInterrupts(unit);
         return status;
     }
 
     status = __ResetSlots(unit, deadline);
     if (status != OS_EOK) {
+        SMMU500FaultUnregisterInterrupts(unit);
         return status;
     }
 
     status = __CheckSIDBits(unit);
     if (status != OS_EOK) {
+        SMMU500FaultUnregisterInterrupts(unit);
         return status;
     }
 
     status = __ResetContextBanks(unit, deadline);
     if (status != OS_EOK) {
+        SMMU500FaultUnregisterInterrupts(unit);
         return status;
     }
 
     // Check for unit failures triggered during setup before moving to Ready.
     status = SMMU500FaultCheckAll(unit);
     if (status != OS_EOK) {
+        SMMU500FaultUnregisterInterrupts(unit);
         return status;
     }
 
@@ -531,6 +844,7 @@ __StartHardware(
 
     status = SMMU500SyncRun(unit, &unit->StartupSync, deadline);
     if (status != OS_EOK) {
+        SMMU500FaultUnregisterInterrupts(unit);
         return status;
     }
 
@@ -639,8 +953,8 @@ SMMU500UnitPoll(
     return DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, unit, faults, capacity, countOut);
 }
 
-// Switch remaining stream slots to fault mode, resuming from CloseIndex if a
-// previous shutdown attempt timed out.
+// Switch remaining Vali-managed stream slots to fault mode, resuming from
+// CloseIndex if a previous shutdown attempt timed out.
 static oserr_t
 __StopSlots(
     _In_ SMMU500Unit_t*            unit,
@@ -649,6 +963,12 @@ __StopSlots(
     oserr_t status;
 
     while (unit->CloseIndex < unit->SlotCount) {
+        if (unit->StartMode == SMMU500StartPreserveFirmware &&
+            unit->Slots[unit->CloseIndex].State == SMMU500SlotFirmware) {
+            unit->CloseIndex++;
+            continue;
+        }
+
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__StopSlots: unit %llx timed out at slot %u of %u",
                     unit->Description.RegisterBase, unit->CloseIndex, unit->SlotCount);
@@ -664,7 +984,8 @@ __StopSlots(
     return OS_EOK;
 }
 
-// Turn off remaining context banks, resuming from CloseIndex after a timeout.
+// Turn off remaining Vali-managed context banks, resuming from CloseIndex after
+// a timeout.
 static oserr_t
 __StopBanks(
     _In_ SMMU500Unit_t*            unit,
@@ -674,6 +995,12 @@ __StopBanks(
     oserr_t  status;
 
     while (unit->CloseIndex < unit->ContextCount) {
+        if (unit->StartMode == SMMU500StartPreserveFirmware &&
+            unit->Contexts[unit->CloseIndex].State == SMMU500ContextBankFirmware) {
+            unit->CloseIndex++;
+            continue;
+        }
+
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__StopBanks: unit %llx timed out at bank %u of %u",
                     unit->Description.RegisterBase, unit->CloseIndex, unit->ContextCount);
@@ -697,8 +1024,9 @@ __StopBanks(
 }
 
 // Shut down hardware in resumable steps: wait for any active sync, set global
-// CR0 to fault mode, fault all stream slots, disable all context banks, and
-// flush the TLB before releasing control memory.
+// CR0 fault controls (disabling Vali fault interrupts), fault Vali-managed
+// stream slots, disable Vali-managed context banks, and flush the TLB before
+// releasing control memory.
 static oserr_t
 __StopHardware(
     _In_ SMMU500Unit_t*            unit,
@@ -712,7 +1040,17 @@ __StopHardware(
     }
 
     if (unit->CloseProgress == SMMU500CloseInitial) {
-        status = __WriteFaultingControls(unit);
+        SpinlockAcquireIrq(&unit->FaultLock);
+        SMMU500FaultDisableGlobalInterrupts(unit);
+        unit->ManagedBanks[0] = 0;
+        unit->ManagedBanks[1] = 0;
+        SpinlockReleaseIrq(&unit->FaultLock);
+
+        if (unit->StartMode == SMMU500StartPreserveFirmware) {
+            status = __WritePreservedControls(unit);
+        } else {
+            status = __WriteFaultingControls(unit);
+        }
         if (status != OS_EOK) {
             return status;
         }
@@ -742,7 +1080,53 @@ __StopHardware(
         return status;
     }
 
+    SMMU500FaultUnregisterInterrupts(unit);
     unit->CloseProgress = SMMU500CloseMemory;
+    return OS_EOK;
+}
+
+oserr_t
+SMMU500UnitStop(
+    _In_ SMMU500Unit_t* unit)
+{
+    if (unit == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Lockless shutdown path called after all other CPUs are halted. Only
+    // touch hardware if Start wrote registers, and leave firmware-owned slots
+    // and banks untouched in preserve mode.
+    if (unit->StartProgress == SMMU500NoWrites) {
+        return OS_EOK;
+    }
+
+    if (unit->GlobalIrqBits != 0) {
+        uint32_t control = __SMMU500Read32(unit->Base.Registers, SMMU500_CR0);
+
+        __SMMU500Write32(unit->Base.Registers, SMMU500_CR0, control & ~unit->GlobalIrqBits);
+        __SMMU500Barrier();
+    }
+
+    for (uint32_t slot = 0; slot < unit->SlotCount; slot++) {
+        if (unit->StartMode == SMMU500StartPreserveFirmware &&
+            unit->Slots[slot].State == SMMU500SlotFirmware) {
+            continue;
+        }
+        __SMMU500Write32(unit->Base.Registers, SMMU500_S2CR(slot), SMMU500_S2CR_FAULT);
+        __SMMU500Barrier();
+        __SMMU500Write32(unit->Base.Registers, SMMU500_SMR(slot), 0);
+    }
+
+    for (uint32_t bank = 0; bank < unit->ContextCount; bank++) {
+        if (unit->StartMode == SMMU500StartPreserveFirmware &&
+            unit->Contexts[bank].State == SMMU500ContextBankFirmware) {
+            continue;
+        }
+        __SMMU500Write32(unit->Base.Registers,
+                         __SMMU500ContextBankOffset(unit, bank) + SMMU500_CB_SCTLR,
+                         0);
+    }
+    __SMMU500Barrier();
     return OS_EOK;
 }
 

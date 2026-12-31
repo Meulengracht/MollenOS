@@ -36,7 +36,6 @@ AcpiInitializeEarly(void)
 {
     const ACPI_TABLE_HEADER* header;
     oserr_t                  osStatus;
-    oserr_t                  tableStatus;
     TRACE("AcpiInitializeEarly()");
 
     // MachineMemoryInitialize must have completed: the table reader maps the
@@ -56,27 +55,7 @@ AcpiInitializeEarly(void)
     // the same availability checks as later firmware queries. A hook failure
     // leaves the tables usable for diagnostics and returns to the caller.
     g_acpiStatus = ACPI_AVAILABLE;
-    osStatus = ArchAcpiInitialize();
-
-    // Check for ECDT presence and enumerate. This table is not present on
-    // any of the modern systems, they instead appear in the acpi namespace
-    tableStatus = AcpiTableFind(ACPI_SIG_ECDT, 0, &header);
-    if (tableStatus == OS_EOK) {
-        TRACE("AcpiInitializeEarly Enumerating the ECDT Table");
-        TODO("missing implementation for ACPI ECDT parsing");
-    } else if (tableStatus != OS_ENOENT) {
-        WARNING("AcpiInitializeEarly reading the ECDT failed: %u", tableStatus);
-    }
-
-    // Check for SBST presence and enumerate
-    tableStatus = AcpiTableFind(ACPI_SIG_SBST, 0, &header);
-    if (tableStatus == OS_EOK) {
-        TRACE("AcpiInitializeEarly Parsing the SBST Table");
-        TODO("missing implementation for ACPI SBST parsing");
-    } else if (tableStatus != OS_ENOENT) {
-        WARNING("AcpiInitializeEarly reading the SBST failed: %u", tableStatus);
-    }
-    return osStatus;
+    return ArchAcpiInitialize();
 }
 
 int AcpiAvailable(void)

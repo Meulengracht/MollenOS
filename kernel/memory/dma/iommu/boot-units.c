@@ -24,11 +24,16 @@
 #include <component/timer.h>
 #include <debug.h>
 #include <dma/iommu/boot-units.h>
+#include <futex.h>
 #include <scheduler.h>
 #include <stdatomic.h>
 #include <threading.h>
 
 #include "start.h"
+
+// g_faultPendingMask holds one bit per boot unit index.
+_Static_assert(DMA_IOMMU_MAX_UNITS <= 32U,
+               "g_faultPendingMask requires DMA_IOMMU_MAX_UNITS <= 32");
 
 // One unit in the list. Ops and Unit are written once by DMAIOMMUBootUnitsAdd
 // and do not change after that. State is atomic, because a route lookup may
@@ -45,6 +50,9 @@ typedef struct __BootUnit {
 static __BootUnit_t        g_bootUnits[DMA_IOMMU_MAX_UNITS];
 static uint32_t            g_bootUnitCount;
 static DMAIOMMUFaultPollFn g_faultPoll;
+static _Atomic(uint32_t)   g_faultPendingMask;
+static _Atomic(int)        g_faultSignal;
+static _Atomic(uint32_t)   g_faultWakeErrors;
 
 oserr_t
 DMAIOMMUBootUnitsAdd(
@@ -115,17 +123,53 @@ __StartWaitingUnits(void)
     }
 }
 
+enum __WorkerWaitMode {
+    __WorkerWaitPolled = 0,
+    __WorkerWaitMixed,
+    __WorkerWaitInterrupts
+};
+
+// Returns whether started units use interrupts, polling, or a mix of both.
+static enum __WorkerWaitMode
+__GetWorkerWaitMode(void)
+{
+    uint32_t started = 0;
+    uint32_t interruptUnits = 0;
+
+    for (uint32_t i = 0; i < g_bootUnitCount; i++) {
+        const __BootUnit_t* record = &g_bootUnits[i];
+
+        if (atomic_load(&record->State) != DMAIOMMUBootUnitStarted) {
+            continue;
+        }
+        started++;
+        if (record->Ops->UsesInterrupts != NULL && record->Ops->UsesInterrupts(record->Unit)) {
+            interruptUnits++;
+        }
+    }
+    
+    if (started != 0 && interruptUnits == started) {
+        return __WorkerWaitInterrupts;
+    }
+    if (interruptUnits != 0) {
+        return __WorkerWaitMixed;
+    }
+    return __WorkerWaitPolled;
+}
+
 // Entry of the iommu thread. Finish is called after every unit record
 // is written, so a caller that sees the finished state in DMAIOMMUStartWait
 // also sees which units started. When at least one unit started and a fault
-// callback is registered, this thread stays alive and polls the started units
-// for faults. Otherwise it exits.
+// callback is registered, this thread stays alive and handles faults. When all
+// started units use interrupts it blocks until woken; in mixed mode it waits
+// on a futex with a deadline; in pure-polled mode it sleeps one poll period.
 static void
 __RunWorker(
     _In_ void* argument)
 {
-    OSTimestamp_t deadline;
-    oserr_t       status;
+    OSTimestamp_t        deadline;
+    enum __WorkerWaitMode waitMode;
+    oserr_t              status;
 
     _CRT_UNUSED(argument);
 
@@ -145,24 +189,87 @@ __RunWorker(
         return;
     }
 
-    DEBUG("__RunWorker: the IOMMU fault worker polls the started units");
-    for (;;) {
-        // SchedulerSleep takes a deadline on the monotonic clock, which a
-        // change of the wall clock does not move.
-        SystemTimerGetMonotonicTime(&deadline);
-        OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);
+    waitMode = __GetWorkerWaitMode();
+    if (waitMode == __WorkerWaitInterrupts) {
+        DEBUG("__RunWorker: the IOMMU fault worker waits for fault interrupts from the started units");
+        // Drain any fault that arrived between unit start and entering the wait.
+        atomic_exchange_explicit(&g_faultPendingMask, 0, memory_order_acq_rel);
+        g_faultPoll();
+    } else {
+        DEBUG("__RunWorker: the IOMMU fault worker polls the started units");
+    }
 
-        // OS_EOK: the thread slept until the deadline. OS_EINTERRUPTED: the
-        // thread was woken early. A round is safe at any time, so both go on
-        // with the round. SchedulerSleep only fails for a NULL deadline, which
-        // cannot happen here. Such a failure is logged, and the round still
-        // runs so faults keep being reported.
-        status = SchedulerSleep(&deadline);
-        if (status != OS_EOK && status != OS_EINTERRUPTED) {
-            ERROR("__RunWorker: sleeping between two rounds failed: %u", status);
+    for (;;) {
+        int observed = atomic_load_explicit(&g_faultSignal, memory_order_acquire);
+
+        if (waitMode != __WorkerWaitPolled &&
+            atomic_exchange_explicit(&g_faultPendingMask, 0, memory_order_acq_rel) != 0) {
+            g_faultPoll();
+            continue;
         }
 
+        if (waitMode == __WorkerWaitInterrupts) {
+            // FutexWait with flags=0 hashes the shared kernel physical address,
+            // matching the ISR FutexWake call regardless of active address space.
+            status = FutexWait(NULL, &g_faultSignal, observed, 0, NULL, 0, 0, NULL);
+            if (status != OS_EOK && status != OS_EINTERRUPTED) {
+                ERROR("__RunWorker: waiting for fault interrupts failed: %u", status);
+                SystemTimerGetMonotonicTime(&deadline);
+                OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);
+                status = SchedulerSleep(&deadline);
+                if (status != OS_EOK && status != OS_EINTERRUPTED) {
+                    ERROR("__RunWorker: sleeping after wait failure failed: %u", status);
+                }
+            }
+        } else if (waitMode == __WorkerWaitMixed) {
+            SystemTimerGetMonotonicTime(&deadline);
+            OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);
+
+            status = FutexWait(NULL, &g_faultSignal, observed, 0, NULL, 0, 0, &deadline);
+            if (status != OS_EOK && status != OS_ETIMEOUT && status != OS_EINTERRUPTED) {
+                ERROR("__RunWorker: waiting between polling rounds failed: %u", status);
+                status = SchedulerSleep(&deadline);
+                if (status != OS_EOK && status != OS_EINTERRUPTED) {
+                    ERROR("__RunWorker: sleeping between two rounds failed: %u", status);
+                }
+            }
+        } else {
+            // SchedulerSleep takes a deadline on the monotonic clock, which a
+            // change of the wall clock does not move.
+            SystemTimerGetMonotonicTime(&deadline);
+            OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);
+
+            status = SchedulerSleep(&deadline);
+            if (status != OS_EOK && status != OS_EINTERRUPTED) {
+                ERROR("__RunWorker: sleeping between two rounds failed: %u", status);
+            }
+        }
+
+        if (waitMode != __WorkerWaitPolled) {
+            atomic_exchange_explicit(&g_faultPendingMask, 0, memory_order_acq_rel);
+        }
         g_faultPoll();
+    }
+}
+
+void
+DMAIOMMUBootUnitsNotifyFault(
+    _In_ uint32_t index)
+{
+    oserr_t status;
+
+    if (index >= DMA_IOMMU_MAX_UNITS) {
+        return;
+    }
+
+    atomic_fetch_or_explicit(&g_faultPendingMask, 1U << index, memory_order_release);
+    atomic_fetch_add_explicit(&g_faultSignal, 1, memory_order_release);
+
+    // flags=0 matches FutexWait in __RunWorker so ISR wakes hit the same key.
+    status = FutexWake(&g_faultSignal, 1, 0);
+    if (status != OS_EOK && status != OS_ENOENT) {
+        // Avoid logging inside interrupt context.
+        atomic_fetch_add_explicit(&g_faultWakeErrors, 1, memory_order_relaxed);
     }
 }
 

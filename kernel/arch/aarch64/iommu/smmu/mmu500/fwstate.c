@@ -38,9 +38,12 @@
 // sCR0.USFCFG: a stream no slot matches faults when set, passes when clear.
 #define __CR0_UNMATCHED_FAULT     SMMU500_CR0_UNMATCHED_FAULT
 
-// SMR fields with 15-bit stream IDs (section 9.6.29).
-#define __SMR_ID(smr)             ((smr) & 0x7FFFU)        // ID [14:0]
-#define __SMR_MASK(smr)           (((smr) >> 16) & 0x7FFFU) // MASK [30:16]
+// SMR fields (section 9.6.29). In extended mode, ID is [15:0] and MASK is
+// [31:16], and slot validity lives in S2CR.EXIDVALID (bit 10).
+#define __SMR_ID(smr)             ((smr) & SMMU500_SMR_ID_MASK)
+#define __SMR_MASK(smr)           (((smr) >> SMMU500_SMR_MASK_SHIFT) & SMMU500_SMR_ID_MASK)
+#define __SMR_EXID_ID(smr)        ((smr) & SMMU500_SMR_EXID_ID_MASK)
+#define __SMR_EXID_MASK(smr)      (((smr) >> SMMU500_SMR_MASK_SHIFT) & SMMU500_SMR_EXID_ID_MASK)
 
 // S2CR fields (section 9.6.30).
 #define __S2CR_TYPE(s2cr)         (((s2cr) >> 16) & 3U)    // TYPE [17:16]
@@ -48,6 +51,17 @@
 #define __S2CR_TYPE_TRANSLATE     0U
 #define __S2CR_TYPE_BYPASS        1U
 #define __S2CR_TYPE_FAULT         2U
+
+static bool
+__SlotIsValid(
+    _In_ const SMMU500FirmwareState_t* state,
+    _In_ uint32_t                      slot)
+{
+    if (state->StreamIdFormat == SMMU500StreamIdExtended) {
+        return (state->Routes[slot] & SMMU500_S2CR_EXIDVALID) != 0;
+    }
+    return (state->Matches[slot] & SMMU500_SMR_VALID) != 0;
+}
 
 // CBAR.TYPE [17:16] (section 10.6.1).
 #define __CBAR_TYPE(cbar)         (((cbar) >> 16) & 3U)
@@ -115,7 +129,7 @@ __ReadNamedBanks(
     uint32_t bank;
 
     for (uint32_t slot = 0; slot < state->SlotsRead; slot++) {
-        if ((state->Matches[slot] & SMMU500_SMR_VALID) == 0 ||
+        if (!__SlotIsValid(state, slot) ||
             __S2CR_TYPE(state->Routes[slot]) != __S2CR_TYPE_TRANSLATE) {
             continue;
         }
@@ -169,14 +183,21 @@ SMMU500FirmwareStateRead(
         __Unreadable(stateOut, "the unit has no stream matching");
         return;
     }
-    if ((stateOut->Id0 & __IDR0_EXIDS) != 0) {
-        __Unreadable(stateOut, "the unit uses 16-bit stream IDs");
-        return;
+    stateOut->Control = __SMMU500Read32(registers, SMMU500_CR0);
+    if ((stateOut->Control & SMMU500_CR0_EXIDENABLE) != 0) {
+        if ((stateOut->Id0 & __IDR0_EXIDS) == 0) {
+            __Unreadable(stateOut, "sCR0.EXIDENABLE is set without sIDR0.EXIDS");
+            return;
+        }
+        stateOut->StreamIdFormat = SMMU500StreamIdExtended;
+        stateOut->StreamIdMask = SMMU500_SMR_EXID_ID_MASK;
+    } else {
+        stateOut->StreamIdFormat = SMMU500StreamIdStandard;
+        stateOut->StreamIdMask = (1U << __IDR0_SID_BITS(stateOut->Id0)) - 1U;
     }
 
     stateOut->SlotCount = __IDR0_SLOT_COUNT(stateOut->Id0);
     stateOut->BankCount = __IDR1_BANK_COUNT(stateOut->Id1);
-    stateOut->StreamIdMask = (1U << __IDR0_SID_BITS(stateOut->Id0)) - 1U;
     if (stateOut->SlotCount == 0) {
         __Unreadable(stateOut, "the unit has no stream match slots");
         return;
@@ -184,7 +205,6 @@ SMMU500FirmwareStateRead(
     stateOut->SlotsRead = stateOut->SlotCount < SMMU500_FIRMWARE_MAX_SLOTS ?
         stateOut->SlotCount : SMMU500_FIRMWARE_MAX_SLOTS;
 
-    stateOut->Control = __SMMU500Read32(registers, SMMU500_CR0);
     for (uint32_t slot = 0; slot < stateOut->SlotsRead; slot++) {
         stateOut->Matches[slot] = __SMMU500Read32(registers, SMMU500_SMR(slot));
         stateOut->Routes[slot] = __SMMU500Read32(registers, SMMU500_S2CR(slot));
@@ -244,11 +264,20 @@ SMMU500FirmwareStreamCheck(
     // A slot matches when every ID bit its mask does not ignore is equal.
     for (uint32_t slot = 0; slot < state->SlotsRead; slot++) {
         uint32_t match = state->Matches[slot];
+        uint32_t slotId;
+        uint32_t slotMask;
 
-        if ((match & SMMU500_SMR_VALID) == 0) {
+        if (!__SlotIsValid(state, slot)) {
             continue;
         }
-        if (((streamId ^ __SMR_ID(match)) & ~__SMR_MASK(match) & state->StreamIdMask) == 0) {
+        if (state->StreamIdFormat == SMMU500StreamIdExtended) {
+            slotId = __SMR_EXID_ID(match);
+            slotMask = __SMR_EXID_MASK(match);
+        } else {
+            slotId = __SMR_ID(match);
+            slotMask = __SMR_MASK(match);
+        }
+        if (((streamId ^ slotId) & ~slotMask & state->StreamIdMask) == 0) {
             matched = slot;
             matches++;
         }

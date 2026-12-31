@@ -129,4 +129,50 @@ KERNELABI oserr_t KERNELAPI
 ArmSMMUUnitsCheckNamedComponent(
     _In_ const char* path);
 
+/**
+ * @brief Determines the DMA route flags (direct or translated) for a named
+ * ACPI component that maps to at least one SMMU in the IORT.
+ *
+ * When the device maps to exactly one unit that is waiting or started in the
+ * boot unit list, sets *flagsOut to ACPI_PCI_DMA_TRANSLATED. When that unit
+ * failed to start, returns OS_ENOTSUPPORTED. When no mapped unit is started by
+ * Vali, falls back to the read-only D20 MMU-500 check and sets *flagsOut to
+ * ACPI_PCI_DMA_DIRECT if all streams pass untranslated.
+ *
+ * @param path     Normalized, NUL-terminated ACPI path.
+ * @param flagsOut Receives ACPI_PCI_DMA_DIRECT or ACPI_PCI_DMA_TRANSLATED.
+ * @return OS_EOK on success, OS_EINVALPARAMS for NULL inputs, OS_ENOENT if no
+ *         SMMU mapping matches path, or OS_ENOTSUPPORTED / OS_EOOM on refusal.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUUnitsGetNamedComponentRoute(
+    _In_  const char* path,
+    _Out_ uint32_t*   flagsOut);
+
+/**
+ * @brief Resolves a named ACPI component to its started SMMU unit and stream IDs.
+ *
+ * Never blocks. Call DMAIOMMUStartWait first.
+ *
+ * @param path            Normalized, NUL-terminated ACPI path.
+ * @param unitOut         Receives the started DMAIOMMUUnit_t backend.
+ * @param hardwareIDs     Output buffer for the device's stream IDs.
+ * @param capacity        Maximum entries hardwareIDs can hold.
+ * @param countOut        Receives the number of stream IDs written.
+ * @param cachePolicyOut  Receives the device cache policy from the IORT.
+ * @param addressLimitOut Receives the lower of the route and unit address limits.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid inputs, OS_ENOENT if
+ *         no SMMU translates path, or OS_ENOTSUPPORTED if unstarted, split
+ *         across multiple units, or exceeding capacity.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUUnitsResolveAcpiDevice(
+    _In_  const char*                path,
+    _Out_ DMAIOMMUUnit_t**           unitOut,
+    _Out_ uint32_t*                  hardwareIDs,
+    _In_  uint32_t                   capacity,
+    _Out_ uint32_t*                  countOut,
+    _Out_ enum SHMDeviceCachePolicy* cachePolicyOut,
+    _Out_ uint64_t*                  addressLimitOut);
+
 #endif //!__ARM_SMMU_UNITS_H__

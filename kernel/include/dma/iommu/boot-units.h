@@ -76,6 +76,11 @@ typedef struct DMAIOMMUBootUnitOps {
     // halted and may hold any lock, so the call must not take a lock, sleep or
     // allocate, and it must read from the hardware whether the unit translates.
     oserr_t (*Stop)(void* unit);
+    // Optional. Returns true when all active fault sources on the unit are
+    // reported through interrupts rather than requiring periodic polling.
+    // When NULL or returning false, the worker polls every
+    // DMA_IOMMU_FAULT_POLL_PERIOD_NS.
+    bool (*UsesInterrupts)(void* unit);
 } DMAIOMMUBootUnitOps_t;
 
 /**
@@ -186,5 +191,17 @@ DMAIOMMUBootUnitsPoll(
     _Out_ DMAIOMMUFault_t* faults,
     _In_  uint32_t         capacity,
     _Out_ uint32_t*        countOut);
+
+/**
+ * @brief Wakes the iommu fault worker after a fault interrupt fires.
+ *
+ * Safe to call from interrupt context. Takes no locks, does not sleep, and
+ * allocates no memory.
+ *
+ * @param index Boot unit index returned by DMAIOMMUBootUnitsAdd.
+ */
+KERNELAPI void KERNELABI
+DMAIOMMUBootUnitsNotifyFault(
+    _In_ uint32_t index);
 
 #endif //!__DMA_IOMMU_BOOT_UNITS_H__

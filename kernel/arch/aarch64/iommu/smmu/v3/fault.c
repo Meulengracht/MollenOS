@@ -42,7 +42,21 @@ SMMUv3FaultCheck(
              __SMMUv3Read32(unit->Base.Registers, SMMUV3_GERRORN);
     if (errors != 0) {
         if (!DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
-            ERROR("SMMUv3FaultCheck: global error at %llx: %x", unit->Description.RegisterBase, errors);
+            if ((errors & SMMUV3_GERROR_CMDQ_ERR) != 0) {
+                uint32_t cons = __SMMUv3Read32(unit->Base.Registers, SMMUV3_CMDQ_CONS);
+                uint32_t code = (cons >> SMMUV3_CMDQ_CONS_ERR_SHIFT) & SMMUV3_CMDQ_CONS_ERR_MASK;
+
+                ERROR("SMMUv3FaultCheck: global error at %llx: %x (CMDQ_CONS.ERR %u)",
+                      unit->Description.RegisterBase, errors, code);
+            } else {
+                ERROR("SMMUv3FaultCheck: global error at %llx: %x", unit->Description.RegisterBase, errors);
+            }
+        }
+        if (unit->IrqControl != 0) {
+            unit->IrqControl = 0;
+            __SMMUv3Write32(unit->Base.Registers, SMMUV3_IRQ_CTRL, 0);
+            __SMMUv3Barrier();
+            atomic_store(&unit->InterruptMode, SMMUv3InterruptsDisabled);
         }
         DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
     }
@@ -323,4 +337,173 @@ SMMUv3FaultDrain(
 
     *countOut = count;
     return DMAIOMMUUnitCheck(unit->Base.Backend);
+}
+
+// Kernel interrupt handler for SMMUv3 EventQ and GError SPIs. The hardware
+// event queue and GERROR toggle registers do not require mutex access in ISR
+// context; notify the fault worker thread to drain and inspect them.
+static irqstatus_t
+__SMMUv3InterruptHandler(
+    _In_ InterruptFunctionTable_t* functions,
+    _In_ void*                     context)
+{
+    SMMUv3InterruptEntry_t* entry = context;
+    SMMUv3Unit_t*           unit = entry->Unit;
+
+    (void)functions;
+
+    if (atomic_load(&unit->InterruptMode) == SMMUv3InterruptsDisabled) {
+        return IRQSTATUS_NOT_HANDLED;
+    }
+
+    if ((entry->EventQueue || entry->GlobalError) && unit->FaultNotify != NULL) {
+        unit->FaultNotify(unit->FaultNotifyContext);
+        return IRQSTATUS_HANDLED;
+    }
+    return IRQSTATUS_NOT_HANDLED;
+}
+
+static SMMUv3InterruptEntry_t*
+__GetOrAddInterruptEntry(
+    _In_ SMMUv3Unit_t* unit,
+    _In_ uint32_t      line,
+    _In_ uint32_t      flags)
+{
+    SMMUv3InterruptEntry_t* entry;
+
+    for (uint32_t i = 0; i < unit->InterruptCount; i++) {
+        if (unit->Interrupts[i].Line == line) {
+            return &unit->Interrupts[i];
+        }
+    }
+
+    if (unit->InterruptCount >= SIZEOF_ARRAY(unit->Interrupts)) {
+        return NULL;
+    }
+
+    entry = &unit->Interrupts[unit->InterruptCount++];
+    entry->Unit = unit;
+    entry->Line = line;
+    entry->Flags = flags;
+    entry->Handle = UUID_INVALID;
+    entry->EventQueue = false;
+    entry->GlobalError = false;
+    return entry;
+}
+
+void
+SMMUv3FaultRegisterInterrupts(
+    _In_ SMMUv3Unit_t* unit)
+{
+    SMMUv3InterruptEntry_t* entry;
+    bool                    haveEventQueue = false;
+    bool                    haveGlobalError = false;
+
+    unit->InterruptCount = 0;
+    unit->IrqControl = 0;
+    atomic_store(&unit->InterruptMode, SMMUv3InterruptsDisabled);
+
+    if (unit->FaultNotify == NULL) {
+        return;
+    }
+
+    if (unit->Description.V3.EventQueue.Line != 0 &&
+        unit->Description.V3.EventQueue.Line != UINT32_MAX) {
+        entry = __GetOrAddInterruptEntry(
+            unit,
+            unit->Description.V3.EventQueue.Line,
+            unit->Description.V3.EventQueue.Flags
+        );
+        if (entry != NULL) {
+            entry->EventQueue = true;
+        }
+    }
+
+    if (unit->Description.V3.GlobalError.Line != 0 &&
+        unit->Description.V3.GlobalError.Line != UINT32_MAX) {
+        entry = __GetOrAddInterruptEntry(
+            unit,
+            unit->Description.V3.GlobalError.Line,
+            unit->Description.V3.GlobalError.Flags
+        );
+        if (entry != NULL) {
+            entry->GlobalError = true;
+        }
+    }
+
+    for (uint32_t i = 0; i < unit->InterruptCount; i++) {
+        InterruptDescriptor_t descriptor = { 0 };
+        uuid_t                id;
+
+        entry = &unit->Interrupts[i];
+        descriptor.Line = (int)entry->Line;
+        descriptor.Pin = INTERRUPT_NONE;
+        descriptor.Vectors[0] = INTERRUPT_NONE;
+        descriptor.AcpiConform = entry->Flags | INTERRUPT_ACPICONFORM_SHAREABLE;
+        descriptor.Context = entry;
+        descriptor.ResourceTable.Handler = __SMMUv3InterruptHandler;
+
+        id = __SMMUv3InterruptRegister(&descriptor, INTERRUPT_KERNEL);
+        if (id == UUID_INVALID) {
+            WARNING("SMMUv3FaultRegisterInterrupts: registering line %u at %llx failed",
+                    entry->Line, unit->Description.RegisterBase);
+            continue;
+        }
+
+        entry->Handle = id;
+        if (entry->EventQueue) {
+            haveEventQueue = true;
+        }
+        if (entry->GlobalError) {
+            haveGlobalError = true;
+        }
+    }
+
+    if (haveEventQueue) {
+        unit->IrqControl |= SMMUV3_IRQ_CTRL_EVENTQ_IRQEN;
+    }
+    if (haveGlobalError) {
+        unit->IrqControl |= SMMUV3_IRQ_CTRL_GERROR_IRQEN;
+    }
+
+    if (haveEventQueue && haveGlobalError) {
+        atomic_store(&unit->InterruptMode, SMMUv3InterruptsActive);
+        DEBUG("SMMUv3FaultRegisterInterrupts: unit %llx using interrupts (%u lines)",
+              unit->Description.RegisterBase, unit->InterruptCount);
+    } else if (haveEventQueue || haveGlobalError) {
+        atomic_store(&unit->InterruptMode, SMMUv3InterruptsPartial);
+        WARNING("SMMUv3FaultRegisterInterrupts: unit %llx has partial interrupts (eventq %u, gerror %u), "
+                "falling back to polling",
+                unit->Description.RegisterBase, haveEventQueue ? 1U : 0U, haveGlobalError ? 1U : 0U);
+    } else {
+        atomic_store(&unit->InterruptMode, SMMUv3InterruptsDisabled);
+        WARNING("SMMUv3FaultRegisterInterrupts: unit %llx has no registered fault interrupts, "
+                "falling back to polling",
+                unit->Description.RegisterBase);
+    }
+}
+
+void
+SMMUv3FaultUnregisterInterrupts(
+    _In_ SMMUv3Unit_t* unit)
+{
+    for (uint32_t i = 0; i < unit->InterruptCount; i++) {
+        SMMUv3InterruptEntry_t* entry = &unit->Interrupts[i];
+        oserr_t                 status;
+
+        if (entry->Handle == UUID_INVALID) {
+            continue;
+        }
+
+        status = __SMMUv3InterruptUnregister(entry->Handle);
+        if (status != OS_EOK) {
+            WARNING("SMMUv3FaultUnregisterInterrupts: unregistering line %u at %llx failed: %u",
+                    entry->Line, unit->Description.RegisterBase, status);
+        }
+        entry->Handle = UUID_INVALID;
+    }
+
+    unit->InterruptCount = 0;
+    unit->IrqControl = 0;
+    atomic_store(&unit->InterruptMode, SMMUv3InterruptsDisabled);
 }

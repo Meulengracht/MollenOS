@@ -91,7 +91,9 @@ typedef struct OSDmaAttachmentId {
 // unit and the hardware IDs for every requester by itself.
 #define DMA_REQUESTER_PCI         1U
 #define DMA_REQUESTER_DEVICE_TREE 2U
+#define DMA_REQUESTER_ACPI        3U
 #define DMA_DOMAIN_MAX_MEMBERS    32U
+#define DMA_ACPI_PATH_MAX         128U
 
 // Most memory windows one domain request can list. A PCI root normally has
 // two to four memory windows, so this leaves room for the roots of several
@@ -106,11 +108,15 @@ typedef struct OSDmaAttachmentId {
 /**
  * @brief One sender of DMA requests, as the bus names it.
  *
- * Kind must be DMA_REQUESTER_PCI or DMA_REQUESTER_DEVICE_TREE.
+ * Kind must be DMA_REQUESTER_PCI, DMA_REQUESTER_DEVICE_TREE or
+ * DMA_REQUESTER_ACPI.
  * For DMA_REQUESTER_PCI, Segment is the PCI segment group and Id is the PCI
  * requester ID (bus in bits 15:8, device in bits 7:3, function in bits 2:0).
  * For DMA_REQUESTER_DEVICE_TREE, Segment must be 0 and Id is the Device Tree
- * phandle of the device node (nonzero and not UINT32_MAX). Reserved must be 0.
+ * phandle of the device node (nonzero and not UINT32_MAX).
+ * For DMA_REQUESTER_ACPI, Segment and Id must be 0, RequesterCount must be 1,
+ * WindowCount must be 0, and AcpiPath on OSDmaDomainParameters_t names the
+ * device. Reserved must be 0.
  *
  * RootBus, PathLength and Path tell where a PCI function sits in the bus
  * tree. The kernel cannot read the bus numbers of bridges, so the device
@@ -122,7 +128,8 @@ typedef struct OSDmaAttachmentId {
  * step is the function itself, so it equals the low byte of Id. PathLength
  * must be 1 through DMA_PCI_PATH_MAX, and unused Path bytes must be 0. A
  * function with one step is on RootBus. A function with more steps is on
- * another bus. For DMA_REQUESTER_DEVICE_TREE all three fields must be 0.
+ * another bus. For DMA_REQUESTER_DEVICE_TREE and DMA_REQUESTER_ACPI all three
+ * fields must be 0.
  *
  * DMA_ATTACHMENT_VERSION did not change when the path was added, so the
  * version cannot tell the two layouts apart. The kernel and the device
@@ -162,6 +169,10 @@ typedef struct OSDmaRequester {
  * have a nonzero length, and must not wrap past the end of the address space
  * on the bus or the CPU side. An entry equal in every field to an earlier one
  * is refused. Unused entries must be 0.
+ *
+ * AcpiPath holds the NUL-terminated absolute ACPI path (starting with '\\')
+ * when Requester[0].Kind is DMA_REQUESTER_ACPI, with every byte after the
+ * terminator set to 0. For all other requester kinds, AcpiPath must be all 0.
  */
 typedef struct OSDmaDomainParameters {
     uint32_t                Version;
@@ -174,6 +185,7 @@ typedef struct OSDmaDomainParameters {
     OSDmaRequester_t        Requesters[DMA_DOMAIN_MAX_MEMBERS];
     uuid_t                  Devices[DMA_DOMAIN_MAX_MEMBERS];
     struct PciAddressWindow Windows[DMA_DOMAIN_MAX_WINDOWS];
+    char                    AcpiPath[DMA_ACPI_PATH_MAX];
 } OSDmaDomainParameters_t;
 
 /**

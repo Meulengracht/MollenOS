@@ -29,6 +29,7 @@
 
 DECL_STRUCT(DMAIOMMURoute);
 DECL_STRUCT(DMAIOMMUReservedRange);
+DECL_STRUCT(DMAIOMMUUnit);
 
 /**
  * @brief Finds IOMMU units described by firmware and checks which may be started.
@@ -111,5 +112,31 @@ KERNELAPI oserr_t KERNELABI
 ArchIommuResolveAcpiDevice(
     _In_  const char*           path,
     _Out_ OSFirmwareDmaRoute_t* routeOut);
+
+/**
+ * @brief Finds the started IOMMU unit and hardware IDs for a named ACPI device.
+ *
+ * Never blocks. Call DMAIOMMUStartWait first.
+ *
+ * @param path            Normalized, NUL-terminated ACPI path ("\_SB_.USB3").
+ * @param unitOut         Receives the started IOMMU backend unit on success.
+ * @param hardwareIDs     Output buffer for the device's stream/hardware IDs.
+ * @param capacity        Maximum entries hardwareIDs can hold.
+ * @param countOut        Receives the number of hardware IDs written.
+ * @param addressLimitOut Receives the inclusive address limit of the route.
+ * @param cachePolicyOut  Receives the device cache coherency policy.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid inputs, OS_ENOENT when
+ *         no IOMMU translates the device, or OS_ENOTSUPPORTED when unstarted,
+ *         unsupported, or the ID list exceeds capacity.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchIommuResolveAcpiDomain(
+    _In_  const char*                path,
+    _Out_ DMAIOMMUUnit_t**           unitOut,
+    _Out_ uint32_t*                  hardwareIDs,
+    _In_  uint32_t                   capacity,
+    _Out_ uint32_t*                  countOut,
+    _Out_ enum SHMDeviceCachePolicy* cachePolicyOut,
+    _Out_ uint64_t*                  addressLimitOut);
 
 #endif //!__VALI_ARCH_IOMMU_H__

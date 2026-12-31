@@ -143,6 +143,10 @@ __SubmitSync(
     } else {
         __SMMU500Write32(unit->Base.Registers, SMMU500_TLBIALLNSNH, 0);
     }
+    
+    if ((unit->Errata & SMMU500_ERRATUM_TLBI_BARRIER) != 0) {
+        __SMMU500Barrier();
+    }
     __SMMU500Write32(unit->Base.Registers, SMMU500_TLBGSYNC, 0);
     __SMMU500Barrier();
 }
@@ -153,10 +157,12 @@ SMMU500SyncRun(
     _InOut_ SMMU500Sync_t*            sync,
     _In_    const DMAIOMMUDeadline_t* deadline)
 {
-    oserr_t status;
+    uint32_t maxVmid;
+    oserr_t  status;
 
+    maxVmid = unit->StartMode == SMMU500StartResetAll ? unit->ContextCount : (SMMU500_VMID_COUNT - 1U);
     if ((sync->Scope != SMMU500SyncVMID && sync->Scope != SMMU500SyncAll) ||
-        (sync->Scope == SMMU500SyncVMID && (sync->VMID == 0 || sync->VMID > unit->ContextCount))) {
+        (sync->Scope == SMMU500SyncVMID && (sync->VMID == 0 || sync->VMID > maxVmid))) {
         WARNING("SMMU500SyncRun: invalid scope %u or VMID %u", (uint32_t)sync->Scope, sync->VMID);
         return OS_EINVALPARAMS;
     }
@@ -267,7 +273,35 @@ __ProgramContext(
     SMMU500Unit_t* unit = space->Unit;
     uint32_t       page1 = __SMMU500GlobalPage1Offset(unit);
     uint32_t       bankOffset = __SMMU500ContextBankOffset(unit, space->Bank);
+    uint32_t       control = SMMU500_SCTLR_FAULTS | SMMU500_SCTLR_ENABLE;
     oserr_t        status;
+
+    if ((unit->Errata & SMMU500_ERRATUM_DISABLE_CPRE) != 0) {
+        uint32_t actlr = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_ACTLR);
+        uint32_t desired = actlr & ~SMMU500_ACTLR_PREFETCH;
+
+        if (unit->StartMode == SMMU500StartPreserveFirmware) {
+            uint32_t observed;
+
+            __SMMU500Write32(unit->Base.Registers, bankOffset + SMMU500_CB_ACTLR, desired);
+            __SMMU500Barrier();
+            observed = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_ACTLR);
+            if ((observed & SMMU500_ACTLR_PREFETCH) != 0) {
+                WARNING("__ProgramContext: bank %u ACTLR.CPRE remained set at %llx (read %x)",
+                        space->Bank, unit->Description.RegisterBase, observed);
+            }
+        } else {
+            status = SMMU500WriteChecked(
+                unit,
+                bankOffset + SMMU500_CB_ACTLR,
+                desired,
+                SMMU500_ACTLR_PREFETCH
+            );
+            if (status != OS_EOK) {
+                return status;
+            }
+        }
+    }
 
     status = SMMU500WriteChecked(
         unit,
@@ -283,7 +317,7 @@ __ProgramContext(
     status = SMMU500WriteChecked(
         unit,
         page1 + SMMU500_CBAR(space->Bank),
-        space->Bank + 1U,
+        __SMMU500SpaceVMID(space),
         SMMU500_CBAR_FIELDS
     );
     if (status != OS_EOK) {
@@ -304,12 +338,27 @@ __ProgramContext(
     if (status != OS_EOK) {
         return status;
     }
-    return SMMU500WriteChecked(
+
+    if (__SMMU500BankHasInterrupt(unit, space->Bank)) {
+        control |= SMMU500_SCTLR_CFIE;
+    }
+
+    SpinlockAcquireIrq(&unit->FaultLock);
+    unit->ManagedBanks[space->Bank >> 6] |= 1ULL << (space->Bank & 63U);
+    SpinlockReleaseIrq(&unit->FaultLock);
+
+    status = SMMU500WriteChecked(
         unit,
         bankOffset + SMMU500_CB_SCTLR,
-        SMMU500_SCTLR_FAULTS | SMMU500_SCTLR_ENABLE,
+        control,
         SMMU500_SCTLR_FIELDS
     );
+    if (status != OS_EOK) {
+        SpinlockAcquireIrq(&unit->FaultLock);
+        unit->ManagedBanks[space->Bank >> 6] &= ~(1ULL << (space->Bank & 63U));
+        SpinlockReleaseIrq(&unit->FaultLock);
+    }
+    return status;
 }
 
 oserr_t
@@ -447,7 +496,11 @@ SMMU500ContextDisable(
     if (status != OS_EOK) {
         return status;
     }
-    
+
+    SpinlockAcquireIrq(&unit->FaultLock);
+    unit->ManagedBanks[space->Bank >> 6] &= ~(1ULL << (space->Bank & 63U));
+    SpinlockReleaseIrq(&unit->FaultLock);
+
     space->ContextProgress = SMMU500ContextDisabled;
     return OS_EOK;
 }

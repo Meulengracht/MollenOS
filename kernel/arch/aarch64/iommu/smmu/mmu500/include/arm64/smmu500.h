@@ -30,6 +30,28 @@
 DECL_STRUCT(SMMU500Unit);
 
 /**
+ * How SMMU500UnitStart handles stream slots and context banks configured by
+ * firmware.
+ */
+enum SMMU500StartMode {
+    // Reset every stream slot and context bank. Used when Vali manages the
+    // entire unit exclusively.
+    SMMU500StartResetAll = 0,
+    // Keep firmware-configured stream slots and context banks intact. Only
+    // unused slots and banks are reset and allocated by Vali, and an exact
+    // untranslated firmware slot can be moved to a Vali context bank when
+    // that named component connects.
+    SMMU500StartPreserveFirmware
+};
+
+/**
+ * Called from interrupt context after an MMU-500 fault status has been
+ * captured and cleared so the fault worker thread drains it.
+ */
+typedef void (*SMMU500FaultNotifyFn)(
+    _In_ void* context);
+
+/**
  * @brief Probes an MMU-500 controller and creates its software unit record.
  *
  * Copies the firmware description, maps the controller's register window, and
@@ -50,6 +72,63 @@ KERNELABI oserr_t KERNELAPI
 SMMU500UnitCreate(
     _In_    const ArmSMMUDescription_t* description,
     _InOut_ SMMU500Unit_t**             unitOut);
+
+/**
+ * @brief Selects whether startup resets the whole unit or preserves firmware entries.
+ *
+ * Call after SMMU500UnitCreate and before SMMU500UnitStart.
+ *
+ * @param unit Probed unit returned by SMMU500UnitCreate.
+ * @param mode Startup mode to use.
+ * @return OS_EOK on success, OS_EINVALPARAMS for NULL unit or unknown mode,
+ *         or OS_EBUSY if the unit has already started or begun closing.
+ */
+KERNELABI oserr_t KERNELAPI
+SMMU500UnitSetStartMode(
+    _In_ SMMU500Unit_t*        unit,
+    _In_ enum SMMU500StartMode mode);
+
+/**
+ * @brief Configures the callback invoked when an MMU-500 fault interrupt fires.
+ *
+ * Call after SMMU500UnitCreate and before SMMU500UnitStart. The callback runs
+ * in interrupt context with no unit lock held and must not sleep or allocate.
+ *
+ * @param unit    Probed unit returned by SMMU500UnitCreate.
+ * @param notify  Callback to invoke, or NULL to disable interrupt registration.
+ * @param context Context pointer passed unchanged to notify.
+ * @return OS_EOK on success, OS_EINVALPARAMS if unit is NULL, or OS_EBUSY if
+ *         the unit has already started or begun closing.
+ */
+KERNELABI oserr_t KERNELAPI
+SMMU500UnitConfigureInterrupts(
+    _In_     SMMU500Unit_t*       unit,
+    _In_Opt_ SMMU500FaultNotifyFn notify,
+    _In_Opt_ void*                context);
+
+/**
+ * @brief Tells whether all active fault sources on the unit use interrupts.
+ *
+ * @param unit MMU-500 unit handle, or NULL.
+ * @return true when global and managed context bank fault interrupts are
+ *         registered and enabled, false otherwise (worker should poll).
+ */
+KERNELABI bool KERNELABI
+SMMU500UnitUsesInterrupts(
+    _In_ SMMU500Unit_t* unit);
+
+/**
+ * @brief Turns off Vali-managed translation before power-off or reset.
+ *
+ * Lockless shutdown hook for DMAIOMMUBootUnitsStop. In preserve mode, leaves
+ * untouched firmware slots and context banks alone.
+ *
+ * @param unit MMU-500 unit handle.
+ * @return OS_EOK on success, or OS_EINVALPARAMS if unit is NULL.
+ */
+KERNELABI oserr_t KERNELAPI
+SMMU500UnitStop(
+    _In_ SMMU500Unit_t* unit);
 
 /**
  * @brief Initializes MMU-500 hardware so it can translate DMA traffic.

@@ -142,6 +142,7 @@ ArchIommuResolveAcpiDevice(
 #if defined(VALI_ARM64_SMMU)
     const ArmIortCatalogue_t* catalogue;
     const ArmIortNode_t*      node;
+    uint32_t                  flags = ACPI_PCI_DMA_DIRECT;
     oserr_t                   status;
 #endif
 
@@ -172,13 +173,11 @@ ArchIommuResolveAcpiDevice(
         return OS_EOK;
     }
 
-    // Translated DMA for named components is not built. Behind an MMU-500
-    // that Vali does not start, the device may still use direct DMA when
-    // firmware left every one of its streams untranslated
-    // (docs/acpi-device-bus-design.md, D20). units.c reads such a unit once
-    // and logs its answer.
+    // Named components behind allowlisted MMU-500 units use translated DMA.
+    // Behind an unstarted MMU-500, direct DMA is allowed when firmware left
+    // all streams untranslated (docs/acpi-device-bus-design.md, D20).
     if (__MapsToSmmu(catalogue, node)) {
-        status = ArmSMMUUnitsCheckNamedComponent(path);
+        status = ArmSMMUUnitsGetNamedComponentRoute(path, &flags);
         if (status != OS_EOK) {
             routeOut->Status = OS_ENOTSUPPORTED;
             return OS_EOK;
@@ -186,7 +185,7 @@ ArchIommuResolveAcpiDevice(
     }
 
     routeOut->Status = OS_EOK;
-    routeOut->Flags = ACPI_PCI_DMA_DIRECT;
+    routeOut->Flags = flags;
     routeOut->TableCoherent = node->CachePolicy == SHMDeviceCacheCoherent ? 1 : 0;
     routeOut->AddressLimit = node->AddressLimit;
     return OS_EOK;
@@ -209,6 +208,37 @@ ArchIommuResolveDeviceTree(
     (void)phandle;
     TRACE("ArchIommuResolveDeviceTree: phandle 0x%x has no Device Tree IOMMU in this build", phandle);
     return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+ArchIommuResolveAcpiDomain(
+    _In_  const char*                path,
+    _Out_ DMAIOMMUUnit_t**           unitOut,
+    _Out_ uint32_t*                  hardwareIDs,
+    _In_  uint32_t                   capacity,
+    _Out_ uint32_t*                  countOut,
+    _Out_ enum SHMDeviceCachePolicy* cachePolicyOut,
+    _Out_ uint64_t*                  addressLimitOut)
+{
+    if (path == NULL || unitOut == NULL || hardwareIDs == NULL || capacity == 0 ||
+        countOut == NULL || cachePolicyOut == NULL || addressLimitOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+#if defined(VALI_ARM64_SMMU)
+    return ArmSMMUUnitsResolveAcpiDevice(
+        path,
+        unitOut,
+        hardwareIDs,
+        capacity,
+        countOut,
+        cachePolicyOut,
+        addressLimitOut
+    );
+#else
+    TRACE("ArchIommuResolveAcpiDomain: %s has no translated ACPI domain support in this build", path);
+    return OS_ENOTSUPPORTED;
+#endif
 }
 
 oserr_t
