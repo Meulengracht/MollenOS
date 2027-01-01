@@ -52,13 +52,17 @@ DECL_STRUCT(DMAIOMMUReservedRange);
  * Unit stays valid until shutdown, because a started unit is never destroyed.
  * HardwareID is the ID that the unit sees on the requester's DMA traffic. On
  * Arm it is the stream ID that the IORT maps the PCI requester ID to, or zero
- * on a BCM2712 unit. AddressLimit is the highest device address (inclusive)
- * that both the unit and the firmware route accept. CachePolicy tells whether
- * CPU cache maintenance is needed around DMA.
+ * on a BCM2712 unit. AddressBase is the lowest device address (inclusive) in
+ * the unit's translated window: zero when the window starts at device address
+ * zero, or a granule-aligned bus offset (for example 0x10_0000_0000 for BCM2712
+ * iommu5). AddressLimit is the highest device address (inclusive) that both
+ * the unit and the firmware route accept. CachePolicy tells whether CPU cache
+ * maintenance is needed around DMA.
  */
 typedef struct DMAIOMMURoute {
     DMAIOMMUUnit_t*           Unit;
     uint32_t                  HardwareID;
+    uint64_t                  AddressBase;
     uint64_t                  AddressLimit;
     enum SHMDeviceCachePolicy CachePolicy;
 } DMAIOMMURoute_t;

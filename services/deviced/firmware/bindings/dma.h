@@ -138,4 +138,47 @@ FdtPlatformTranslatedDma(
     _Out_ uint32_t*              phandleOut,
     _Out_ enum DmDmaCachePolicy* cachePolicyOut);
 
+/**
+ * @brief Return the phandle of the single-domain IOMMU serving a platform node.
+ *
+ * Checks that @p node carries a single-cell "iommus" property referencing an
+ * enabled, well-formed Device Tree node with "#iommu-cells = <0>". Devices
+ * that share such an IOMMU cannot be isolated from one another and must be
+ * placed in one DMA domain.
+ *
+ * @param tree            Parsed firmware tree with a reference held by the caller.
+ * @param node            Structure offset of the platform device node.
+ * @param iommuPhandleOut Receives the target IOMMU phandle on OS_EOK, or 0 otherwise.
+ * @return OS_EOK when @p node belongs to an "#iommu-cells = <0>" IOMMU group,
+ *         OS_ENOENT when "iommus" is absent, multi-cell, or refers to a node
+ *         without "#iommu-cells = <0>", OS_EINVALPARAMS for NULL inputs, or
+ *         OS_ENOTSUPPORTED when the phandle or target IOMMU node is invalid or disabled.
+ */
+oserr_t
+FdtPlatformIommuGroup(
+    _In_  const struct FdtTree* tree,
+    _In_  uint32_t              node,
+    _Out_ uint32_t*             iommuPhandleOut);
+
+/**
+ * @brief Insert another device into a DMA description's sorted OtherMembers list.
+ *
+ * Keeps OtherMembers ordered by ascending RequesterId and rejects duplicates
+ * (by DeviceId or RequesterId), self entries, invalid IDs, or overflow beyond
+ * DM_DMA_MAX_OTHER_MEMBERS.
+ *
+ * @param description Description whose OtherMembers list is updated.
+ * @param selfDevice  Registry ID of the described device itself.
+ * @param peerDevice  Registry ID of the sibling sharing the same IOMMU unit.
+ * @param peerPhandle Device Tree phandle of the sibling node.
+ * @return OS_EOK on success, OS_EINVALPARAMS for NULL or duplicate/invalid IDs,
+ *         or OS_ENOTSUPPORTED when the group exceeds DM_DMA_MAX_OTHER_MEMBERS.
+ */
+oserr_t
+FdtPlatformAddGroupMember(
+    _InOut_ DmDmaDescription_t* description,
+    _In_    uuid_t              selfDevice,
+    _In_    uuid_t              peerDevice,
+    _In_    uint32_t            peerPhandle);
+
 #endif

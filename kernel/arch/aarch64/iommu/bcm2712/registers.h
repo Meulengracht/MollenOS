@@ -121,6 +121,10 @@
 #define BCM2712_PTE_SIZE_SUPER (2U << BCM2712_PTE_SIZE_SHIFT)
 #define BCM2712_PTE_SIZE_HUGE  (3U << BCM2712_PTE_SIZE_SHIFT)
 
+// 4 GiB translated window size and the required alignment of dma-iova-offset.
+#define BCM2712_IOMMU_WINDOW_SIZE       (4ULL * 1024ULL * 1024ULL * 1024ULL)
+#define BCM2712_IOMMU_IOVA_OFFSET_ALIGN BCM2712_IOMMU_WINDOW_SIZE
+
 // 4 GiB translated window starting at device address 0.
 #define BCM2712_IOMMU_ADDRESS_LIMIT 0xFFFFFFFFULL
 
@@ -130,6 +134,7 @@
 // Largest physical page sizes handled as TLB hints.
 #define BCM2712_PAGE_SIZE_64K (64ULL * 1024ULL)
 #define BCM2712_PAGE_SIZE_1M  (1024ULL * 1024ULL)
+#define BCM2712_PAGE_SIZE_4M  (4ULL * 1024ULL * 1024ULL)
 
 // Table pool sizing: 1024 L2 tables plus root, blocking table, default page and spare.
 #define BCM2712_IOMMU_POOL_PAGES 1028U

@@ -51,6 +51,11 @@ __IsSupportedDescription(
     if (description->SiblingCount > BCM2712_IOMMU_MAX_SIBLINGS) {
         return false;
     }
+
+    if ((description->IovaOffset & (BCM2712_IOMMU_IOVA_OFFSET_ALIGN - 1ULL)) != 0 ||
+        description->IovaOffset > UINT64_MAX - BCM2712_IOMMU_ADDRESS_LIMIT) {
+        return false;
+    }
     return true;
 }
 
@@ -364,11 +369,12 @@ BCM2712IommuUnitCreate(
         return status;
     }
 
-    // The unit has no device addresses that it leaves untranslated, so the
-    // reserved ranges stay empty.
+    // The unit translates the 4 GiB window [IovaOffset, IovaOffset + 4 GiB)
+    // with no bypass range. Hardware sees addresses with IovaOffset subtracted
+    // by inbound bus translation, so the page table itself remains 32-bit.
     config = (DMAIOMMUUnitConfig_t) {
         .Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE,
-        .AddressLimit = BCM2712_IOMMU_ADDRESS_LIMIT,
+        .AddressLimit = description->IovaOffset + BCM2712_IOMMU_ADDRESS_LIMIT,
         .PhysicalLimit = (1ULL << BCM2712_MAX_PA_BITS) - 1ULL,
         .CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS
     };

@@ -64,10 +64,16 @@ typedef struct BCM2712IommuSibling {
 
 /**
  * @brief Firmware parameters for one BCM2712 IOMMU unit.
+ *
+ * IovaOffset is the base device address (aligned to 4 GiB) that inbound bus
+ * translation subtracts before addresses reach this unit (for example 64 GiB
+ * on iommu5 behind PCIe2). It is zero when consumer addresses reach the unit
+ * untranslated.
  */
 typedef struct BCM2712IommuDescription {
     uint64_t              RegisterBase;
     uint64_t              RegisterLength;
+    uint64_t              IovaOffset;
     BCM2712IommuCache_t*  Cache;
     uint32_t              SiblingCount;
     BCM2712IommuSibling_t Siblings[BCM2712_IOMMU_MAX_SIBLINGS];
@@ -75,20 +81,21 @@ typedef struct BCM2712IommuDescription {
 
 // Discovery status for one DT unit node. Only an Eligible unit is started.
 enum BCM2712IommuNodeStatus {
-    BCM2712IommuNodeEligible,    // Exactly one device can use the unit.
-    BCM2712IommuNodeSkipped,     // No device uses the unit, or it is out of scope (iommu5).
-    BCM2712IommuNodeUnsupported, // The unit node or its bus cannot be used.
-    BCM2712IommuNodeManyUsers    // More than one device can use the unit. One unit
-                                 // serves one domain, so none of them gets DMA.
+    BCM2712IommuNodeEligible,    // Between 1 and DMA_DOMAIN_MAX_MEMBERS devices share the unit.
+    BCM2712IommuNodeSkipped,     // No enabled device uses the unit.
+    BCM2712IommuNodeUnsupported, // The unit node, dma-iova-offset, or its bus cannot be used.
+    BCM2712IommuNodeManyUsers    // More than DMA_DOMAIN_MAX_MEMBERS enabled devices use the unit,
+                                 // which exceeds one kernel DMA domain.
 };
 
 /**
- * @brief Discovered unit description paired with its cache index and status.
+ * @brief Discovered unit description paired with its cache index, offset and status.
  */
 typedef struct BCM2712IommuDiscoveredUnit {
     enum BCM2712IommuNodeStatus Status;
     uint64_t                    RegisterBase;
     uint64_t                    RegisterLength;
+    uint64_t                    IovaOffset;
     uint32_t                    CacheIndex;
     uint32_t                    SiblingCount;
     BCM2712IommuSibling_t       Siblings[BCM2712_IOMMU_MAX_SIBLINGS];

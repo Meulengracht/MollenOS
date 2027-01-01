@@ -23,7 +23,9 @@
 
 #include <bus/pci/dma.h>
 
+struct FdtPciHost;
 struct PciDevice;
+struct Rp1Child;
 
 /**
  * @brief Describe a child DMA path through its existing RP1 PCI attachment.
@@ -51,5 +53,39 @@ Rp1GetDmaDescription(
     _In_  const struct PciDevice*   parent,
     _In_  uint32_t                  childNode,
     _Out_ struct PciDmaDescription* description);
+
+/**
+ * @brief Query whether an RP1 child node uses a valid translated IOMMU route.
+ *
+ * Returns OS_EOK only when both FdtPlatformTranslatedDma and
+ * FdtPlatformIommuGroup succeed on @p childNode, meaning it references an
+ * enabled "#iommu-cells = <0>" IOMMU such as BCM2712 iommu5.
+ *
+ * @param host      Firmware PCI host record owning the RP1 device tree.
+ * @param childNode Structure offset of the RP1 child node.
+ * @return OS_EOK for a valid translated RP1 child, OS_ENOENT when it has no
+ *         IOMMU property, or an error for malformed/unsupported properties.
+ */
+__EXTERN oserr_t
+Rp1ChildHasTranslatedDma(
+    _In_ const struct FdtPciHost* host,
+    _In_ uint32_t                 childNode);
+
+/**
+ * @brief Describe translated DMA for an RP1 child behind a shared IOMMU.
+ *
+ * Collects all sibling children on the same RP1 bus referencing the same
+ * "#iommu-cells = <0>" IOMMU phandle so they share one DMA domain.
+ *
+ * @param child       RP1 child device to describe.
+ * @param description Receives the translated DMA description on success.
+ * @return OS_EOK on success, OS_ENOENT when the child has no IOMMU route,
+ *         OS_EBUSY when the parent or a sibling lacks a registry ID, or an
+ *         error for malformed/unsupported group properties.
+ */
+__EXTERN oserr_t
+Rp1DescribeTranslatedDma(
+    _In_  const struct Rp1Child* child,
+    _Out_ DmDmaDescription_t*    description);
 
 #endif

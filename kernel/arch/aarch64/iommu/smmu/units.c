@@ -543,6 +543,7 @@ ArmSMMUUnitsResolvePci(
 
     routeOut->Unit = backend;
     routeOut->HardwareID = route.Requesters[0];
+    routeOut->AddressBase = 0;
     routeOut->AddressLimit = route.AddressLimit < unitLimit ? route.AddressLimit : unitLimit;
     routeOut->CachePolicy = route.CachePolicy;
     return OS_EOK;

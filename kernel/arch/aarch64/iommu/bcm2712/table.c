@@ -43,7 +43,9 @@ __EncodeLeafSized(
     uint32_t entry = BCM2712_PTE_VALID;
 
     (void)kind;
-    if (pageSize == BCM2712_PAGE_SIZE_1M) {
+    if (pageSize == BCM2712_PAGE_SIZE_4M) {
+        entry |= BCM2712_PTE_SIZE_HUGE;
+    } else if (pageSize == BCM2712_PAGE_SIZE_1M) {
         entry |= BCM2712_PTE_SIZE_SUPER;
     } else if (pageSize == BCM2712_PAGE_SIZE_64K) {
         entry |= BCM2712_PTE_SIZE_BIG;
@@ -103,18 +105,22 @@ BCM2712TableConfigInitialize(
     unit->TableFormat.IsTable = __IsTable;
     unit->TableFormat.GetAddress = __GetAddress;
 
-    // Install super (1 MiB) then big (64 KiB) TLB size hints in strictly
-    // descending order when hardware advertises the expected shifts.
+    // Install TLB size hints in strictly descending order: 4 MiB (huge),
+    // 1 MiB (super), then 64 KiB (big). Hardware versions >= 4 always support
+    // the 4 MiB hint (one full 1024-entry L2 table) with no DEBUG_INFO shift
+    // field. Every 4 KiB L2 leaf in an aligned 4 MiB contiguous run receives
+    // BCM2712_PTE_SIZE_HUGE. IsTable only matches L1 table entries, which
+    // never carry SIZE_HUGE. Super and big hints are added when DEBUG_INFO
+    // reports the expected shift fields.
+    unit->TableFormat.LeafSizes[leafSizeCount++] = BCM2712_PAGE_SIZE_4M;
     if (superShift == BCM2712_EXPECTED_SUPER_SHIFT) {
         unit->TableFormat.LeafSizes[leafSizeCount++] = BCM2712_PAGE_SIZE_1M;
     }
     if (bigShift == BCM2712_EXPECTED_BIG_SHIFT) {
         unit->TableFormat.LeafSizes[leafSizeCount++] = BCM2712_PAGE_SIZE_64K;
     }
-    if (leafSizeCount != 0) {
-        unit->TableFormat.LeafSizeCount = leafSizeCount;
-        unit->TableFormat.EncodeLeafSized = __EncodeLeafSized;
-    }
+    unit->TableFormat.LeafSizeCount = leafSizeCount;
+    unit->TableFormat.EncodeLeafSized = __EncodeLeafSized;
 
     // Table pool comes from uncached device memory, so Flush stays NULL and
     // ordering relies on __BCM2712Barrier plus iommuc/TLB invalidation.
@@ -425,16 +431,24 @@ BCM2712MappingPrepare(
         return OS_ENOTSUPPORTED;
     }
 
+    // Reject addresses below the unit's bus dma-iova-offset before subtracting
+    // it to obtain the 32-bit table and SHOOT_DOWN address.
+    if (config->DeviceAddress < space->Unit->Description.IovaOffset) {
+        return OS_EINVALPARAMS;
+    }
+
     mapping = kmalloc(sizeof(BCM2712Mapping_t));
     if (mapping == NULL) {
         return OS_EOOM;
     }
 
     memset(mapping, 0, sizeof(BCM2712Mapping_t));
-    mapping->Invalidation.DeviceAddress = config->DeviceAddress;
+    mapping->TranslatedConfig = *config;
+    mapping->TranslatedConfig.DeviceAddress -= space->Unit->Description.IovaOffset;
+    mapping->Invalidation.DeviceAddress = mapping->TranslatedConfig.DeviceAddress;
     mapping->Invalidation.Length = config->Length;
 
-    status = DMAIOMMUPageTableMappingReserve(&space->Table, config, &mapping->Base.Table);
+    status = DMAIOMMUPageTableMappingReserve(&space->Table, &mapping->TranslatedConfig, &mapping->Base.Table);
     if (status != OS_EOK) {
         if (!DMAIOMMUPageTableMappingHoldsPages(&mapping->Base.Table)) {
             kfree(mapping);

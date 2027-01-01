@@ -264,11 +264,11 @@ __PciPathIsValid(
     return description->RootBus != bus;
 }
 
-// Checks the other members of a function group. The kernel creates the domain
-// from this list, so a wrong entry would put a stranger into the domain. Every
-// member is another function of the same PCI device. The requester IDs go up
-// from entry to entry, so none is there twice. The device IDs must be valid and
-// all different.
+// Checks the other members of a shared DMA group. For PCI, every member is
+// another function of the same PCI device. For Device Tree, every member is
+// another platform node referencing the same #iommu-cells = <0> unit, with a
+// valid non-reserved phandle. The requester IDs go up from entry to entry so
+// none appears twice, and the device IDs must be valid and all different.
 static bool
 __OtherMembersAreValid(
     _In_ const DmDmaDescription_t* description)
@@ -279,11 +279,27 @@ __OtherMembersAreValid(
         return false;
     }
 
+    if (description->OtherMemberCount != 0 &&
+        description->RequesterKind != DmDmaRequesterPci &&
+        description->RequesterKind != DmDmaRequesterDeviceTree) {
+        return false;
+    }
+
     for (uint32_t i = 0; i < description->OtherMemberCount; i++) {
         const DmDmaMember_t* member = &description->OtherMembers[i];
 
-        if (member->RequesterId >> DM_DMA_REQUESTER_DEVICE_SHIFT != pciDevice ||
-            member->RequesterId == description->RequesterId ||
+        if (description->RequesterKind == DmDmaRequesterPci) {
+            if (member->RequesterId > DM_DMA_REQUESTER_ID_MAX ||
+                member->RequesterId >> DM_DMA_REQUESTER_DEVICE_SHIFT != pciDevice) {
+                return false;
+            }
+        } else {
+            if (member->RequesterId == 0 || member->RequesterId == UINT32_MAX) {
+                return false;
+            }
+        }
+
+        if (member->RequesterId == description->RequesterId ||
             member->DeviceId == UUID_INVALID || member->DeviceId == description->DeviceId) {
             return false;
         }
@@ -376,11 +392,11 @@ __DmaDescriptionIsValid(
                     description->Segment == 0 &&
                     description->RequesterId != 0 &&
                     description->RequesterId != UINT32_MAX &&
-                    description->OtherMemberCount == 0 &&
                     __PciPathIsEmpty(description) &&
                     __AcpiPathIsEmpty(description) &&
                     (description->CachePolicy == DmDmaCacheCoherent ||
-                     description->CachePolicy == DmDmaCacheNonCoherent);
+                     description->CachePolicy == DmDmaCacheNonCoherent) &&
+                    __OtherMembersAreValid(description);
             }
             if (description->RequesterKind == DmDmaRequesterAcpi) {
                 return description->Map.Count == 0 &&
@@ -630,6 +646,16 @@ __DropTranslatedRoute(
     if (entry->Description.RequesterKind == DmDmaRequesterAcpi) {
         WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for ACPI device %s: %u",
                 entry->Device, entry->Description.AcpiPath, status);
+    } else if (entry->Description.RequesterKind == DmDmaRequesterDeviceTree) {
+        if (entry->Description.OtherMemberCount == 0) {
+            WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for DT phandle %u: %u",
+                    entry->Device, entry->Description.RequesterId, status);
+        } else {
+            WARNING("__DropTranslatedRoute: device %u and the %u other members of its DT IOMMU group "
+                    "get no DMA, no domain for phandle %u: %u",
+                    entry->Device, entry->Description.OtherMemberCount,
+                    entry->Description.RequesterId, status);
+        }
     } else if (entry->Description.OtherMemberCount == 0) {
         WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for segment %u requester 0x%04x: %u",
                 entry->Device, entry->Description.Segment, entry->Description.RequesterId, status);

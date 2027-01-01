@@ -110,7 +110,19 @@ __Rp1BusDescribeDma(
     oserr_t                  status;
 
     TRACE("__Rp1BusDescribeDma(child=%u)", child->Firmware.NodeOffset);
-    
+
+    // Children behind a shared #iommu-cells = <0> IOMMU (such as BCM2712
+    // iommu5) use a translated Device Tree domain instead of direct PCI ranges.
+    status = Rp1DescribeTranslatedDma(child, &result);
+    if (status == OS_EOK) {
+        *description = result;
+        return OS_EOK;
+    } else if (status != OS_ENOENT) {
+        WARNING("__Rp1BusDescribeDma: child %u translated DMA description failed (%u)",
+                child->Firmware.NodeOffset, status);
+        return status;
+    }
+
     // Use this child's PCI device to read the DMA map configured for its hardware.
     status = Rp1GetDmaDescription(
         child->Bus->Parent,

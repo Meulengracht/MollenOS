@@ -1145,6 +1145,7 @@ X86IommuUnitsResolvePci(
     // unit looks the function up by it.
     routeOut->Unit = backend;
     routeOut->HardwareID = (uint16_t)requester->Id;
+    routeOut->AddressBase = 0;
     routeOut->AddressLimit = unitLimit;
     routeOut->CachePolicy = SHMDeviceCacheCoherent;
     return OS_EOK;

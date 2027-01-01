@@ -23,6 +23,7 @@
 #include <bus/rp1/rp1.h>
 #include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
+#include <bus/rp1/dma.h>
 #include <bus/rp1/registers.h>
 #include <bus/rp1/runtime.h>
 #include <bus/rp1/waiting.h>
@@ -383,6 +384,12 @@ __Rp1ChildIsUsable(
     }
 
     if (hostMap == NULL) {
+        return 1;
+    }
+
+    // Children behind a valid #iommu-cells = <0> IOMMU (such as BCM2712
+    // iommu5) use translated DMA instead of direct FdtComposeRp1Dma ranges.
+    if (Rp1ChildHasTranslatedDma(bus->Host, child->Firmware.NodeOffset) == OS_EOK) {
         return 1;
     }
 

@@ -20,7 +20,9 @@
 
 #include <debug.h>
 #include <fdt/dma.h>
+#include <fdt/pci.h>
 #include <fdt/reader.h>
+#include <os/types/dma_attachment.h>
 #include <string.h>
 
 #include "private.h"
@@ -350,17 +352,171 @@ __AddUnitUser(
     users->Count++;
 }
 
-// One line for a unit that is not started because more than one device can
-// use it. It names the unit, its first two users and how many there are.
+static bool
+__IsPciMemorySpace(
+    _In_ uint32_t attributes)
+{
+    enum FdtPciSpace space = FDT_PCI_SPACE_FROM_ATTRIBUTES(attributes);
+
+    return space == FdtPciSpaceMemory32 || space == FdtPciSpaceMemory64;
+}
+
+// Translates a 4 GiB consumer address window [base, base + 4 GiB) up through
+// one bus node's dma-ranges. Returns true and updates *baseInOut when the
+// entire 4 GiB span passes through cleanly.
+static bool
+__TranslateBusWindow(
+    _In_    const DeviceTreeNode_t* bus,
+    _InOut_ uint64_t*               baseInOut)
+{
+    const DeviceTreeProperty_t* ranges = DeviceTreeGetProperty(bus, "dma-ranges");
+    FdtDmaProperty_t            property = {
+        .ChildFormat = __IsPciNode(bus) ? FdtDmaAddressPci : FdtDmaAddressSimple,
+        .ParentFormat = __IsPciNode(bus->Parent) ? FdtDmaAddressPci : FdtDmaAddressSimple
+    };
+    FdtDmaBusWindows_t          windows;
+    uint64_t                    currentBase = *baseInOut;
+    oserr_t                     status;
+
+    if (ranges != NULL) {
+        property.Bytes = ranges->Value;
+        property.Length = ranges->Length;
+    }
+
+    if (__ReadCellsOrDefault(bus, "#address-cells", 2, &property.ChildCells) != OS_EOK ||
+        __ReadCellsOrDefault(bus->Parent, "#address-cells", 2, &property.ParentCells) != OS_EOK ||
+        __ReadCellsOrDefault(bus, "#size-cells", 1, &property.SizeCells) != OS_EOK) {
+        return false;
+    }
+
+    status = FdtDmaDecode(&property, &windows, NULL);
+    if (status != OS_EOK) {
+        return false;
+    }
+
+    if (windows.State == FdtDmaPropertyIdentity) {
+        return currentBase <= windows.ChildLimit &&
+               BCM2712_IOMMU_WINDOW_SIZE - 1ULL <= windows.ChildLimit - currentBase;
+    }
+
+    if (windows.State != FdtDmaPropertyWindows) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < windows.Count; i++) {
+        const FdtDmaWindow_t* window = &windows.Windows[i];
+        uint64_t              offsetInWindow;
+
+        if (property.ChildFormat == FdtDmaAddressPci && !__IsPciMemorySpace(window->ChildAttributes)) {
+            continue;
+        }
+        if (property.ParentFormat == FdtDmaAddressPci && !__IsPciMemorySpace(window->ParentAttributes)) {
+            continue;
+        }
+        if (currentBase < window->ChildBase) {
+            continue;
+        }
+
+        offsetInWindow = currentBase - window->ChildBase;
+        if (offsetInWindow >= window->Length ||
+            window->Length - offsetInWindow < BCM2712_IOMMU_WINDOW_SIZE) {
+            continue;
+        }
+
+        if (window->ParentBase > UINT64_MAX - offsetInWindow) {
+            return false;
+        }
+        
+        *baseInOut = window->ParentBase + offsetInWindow;
+        return true;
+    }
+    return false;
+}
+
+// Verifies the parent path of a consumer behind a unit with a non-zero
+// dma-iova-offset. Walks from the device's parent up to the root, rejecting
+// disabled or redirected buses and proving that [iovaOffset, iovaOffset + 4 GiB)
+// translates through dma-ranges (including PCI bridges such as PCIe2/RP1) to
+// [0, 4 GiB) at the root bus where the IOMMU hardware observes addresses.
+static bool
+__CheckConsumerParentPath(
+    _In_ const DeviceTreeNode_t* device,
+    _In_ uint64_t                iovaOffset)
+{
+    const DeviceTreeNode_t* node;
+    uint64_t                currentBase = iovaOffset;
+
+    if (iovaOffset == 0) {
+        return __CheckParentPathOneToOne(device);
+    }
+
+    for (node = device->Parent; node != NULL; node = node->Parent) {
+        if (!DeviceTreeIsEnabled(node) ||
+            DeviceTreeGetProperty(node, "iommus") != NULL ||
+            DeviceTreeGetProperty(node, "iommu-map") != NULL ||
+            DeviceTreeGetProperty(node, "dma-parent") != NULL ||
+            DeviceTreeGetProperty(node, "memory-region") != NULL) {
+            return false;
+        }
+
+        if (node->Parent != NULL && !__TranslateBusWindow(node, &currentBase)) {
+            return false;
+        }
+    }
+
+    return currentBase == 0;
+}
+
+// Reads the optional dma-iova-offset property of a BCM2712 IOMMU node. When
+// present it must be an 8-byte big-endian integer aligned to 4 GiB so the
+// unit's 4 GiB window fits without wrapping 64-bit device addresses.
+static oserr_t
+__ReadUnitIovaOffset(
+    _In_  const DeviceTreeNode_t* unitNode,
+    _Out_ uint64_t*               iovaOffsetOut)
+{
+    const DeviceTreeProperty_t* prop = DeviceTreeGetProperty(unitNode, "dma-iova-offset");
+    uint64_t                    high;
+    uint64_t                    low;
+    uint64_t                    offset;
+
+    *iovaOffsetOut = 0;
+    if (prop == NULL) {
+        return OS_EOK;
+    }
+
+    if (prop->Value == NULL || prop->Length != 8U) {
+        WARNING("BCM2712 DT: IOMMU %s has malformed dma-iova-offset length %u",
+                unitNode->Name, prop->Length);
+        return OS_ENOTSUPPORTED;
+    }
+
+    high = (uint64_t)FdtReadBe32(prop->Value);
+    low = (uint64_t)FdtReadBe32((const uint8_t*)prop->Value + 4U);
+    offset = (high << 32) | low;
+
+    if ((offset & (BCM2712_IOMMU_IOVA_OFFSET_ALIGN - 1ULL)) != 0 ||
+        offset > UINT64_MAX - BCM2712_IOMMU_ADDRESS_LIMIT) {
+        WARNING("BCM2712 DT: IOMMU %s has unsupported dma-iova-offset 0x%llx",
+                unitNode->Name, (unsigned long long)offset);
+        return OS_ENOTSUPPORTED;
+    }
+
+    *iovaOffsetOut = offset;
+    return OS_EOK;
+}
+
+// One line for a unit that is not started because more enabled devices use it
+// than fit in one kernel DMA domain.
 static void
 __LogManyUsers(
     _In_ const DeviceTreeNode_t*     unitNode,
     _In_ const __BCM2712UnitUsers_t* users)
 {
-    WARNING("BCM2712 DT: IOMMU %s is not started, it has %u users (%s, %s%s). One unit serves one "
-            "domain, so these devices get no DMA",
+    WARNING("BCM2712 DT: IOMMU %s is not started, it has %u users (%s, %s%s). "
+            "At most %u devices fit in one DMA domain, so these devices get no DMA",
             unitNode->Name, users->Count, users->First->Name, users->Second->Name,
-            users->Count > 2U ? " and more" : "");
+            users->Count > 2U ? " and more" : "", DMA_DOMAIN_MAX_MEMBERS);
 }
 
 oserr_t
@@ -447,8 +603,9 @@ BCM2712IommuDiscoverTree(
             continue;
         }
 
-        if (DeviceTreeGetProperty(node, "dma-iova-offset") != NULL) {
-            unit->Status = BCM2712IommuNodeSkipped;
+        status = __ReadUnitIovaOffset(node, &unit->IovaOffset);
+        if (status != OS_EOK) {
+            unit->Status = BCM2712IommuNodeUnsupported;
             continue;
         }
 
@@ -539,7 +696,7 @@ BCM2712IommuDiscoverTree(
             DeviceTreeGetProperty(node, "iommu-map") != NULL ||
             DeviceTreeGetProperty(node, "dma-parent") != NULL ||
             DeviceTreeGetProperty(node, "memory-region") != NULL ||
-            !__CheckParentPathOneToOne(node)) {
+            !__CheckConsumerParentPath(node, discoveryOut->Units[unitIndex].IovaOffset)) {
             routeStatus = OS_ENOTSUPPORTED;
         } else {
             routeStatus = __ReadConsumerCachePolicy(node, &policy);
@@ -558,12 +715,11 @@ BCM2712IommuDiscoverTree(
         }
     }
 
-    // Start a unit only when exactly one device can use it. A unit with no
-    // user is never touched (design section 6.5, step 4). A unit has one page
-    // table and one hardware ID, so it serves one domain (section 6.4), and
-    // deviced creates one domain per device. A unit with more users (iommu2
-    // in the shipped trees) waits for shared domains (section 15). Its users
-    // get OS_ENOTSUPPORTED below, and deviced publishes them without DMA.
+    // Start a unit when between 1 and DMA_DOMAIN_MAX_MEMBERS enabled devices
+    // can use it. Multiple devices behind one #iommu-cells = <0> unit share
+    // one translated domain with hardware ID 0. A unit with no user is never
+    // touched. A unit whose user count exceeds one domain's capacity is not
+    // started, and its users get OS_ENOTSUPPORTED below.
     for (uint32_t i = 0; i < discoveryOut->UnitCount; i++) {
         if (discoveryOut->Units[i].Status != BCM2712IommuNodeEligible) {
             continue;
@@ -571,7 +727,7 @@ BCM2712IommuDiscoverTree(
 
         if (unitUsers[i].Count == 0) {
             discoveryOut->Units[i].Status = BCM2712IommuNodeSkipped;
-        } else if (unitUsers[i].Count > 1U) {
+        } else if (unitUsers[i].Count > DMA_DOMAIN_MAX_MEMBERS) {
             __LogManyUsers(unitNodes[i], &unitUsers[i]);
             discoveryOut->Units[i].Status = BCM2712IommuNodeManyUsers;
         }

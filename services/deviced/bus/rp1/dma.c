@@ -23,6 +23,7 @@
 #include <bus/rp1/bus.h>
 #include <bus/rp1/rp1.h>
 #include <bus/pci/device.h>
+#include <firmware/bindings/dma.h>
 #include <os/syslog.h>
 
 oserr_t
@@ -85,5 +86,148 @@ Rp1GetDmaDescription(
     *description = result;
     TRACE("Rp1GetDmaDescription: child %u has %u ranges, cache policy %u",
         childNode, result.Map.Count, result.CachePolicy);
+    return OS_EOK;
+}
+
+oserr_t
+Rp1ChildHasTranslatedDma(
+    _In_ const struct FdtPciHost* host,
+    _In_ uint32_t                 childNode)
+{
+    uint32_t              phandle = 0;
+    uint32_t              iommuPhandle = 0;
+    enum DmDmaCachePolicy cachePolicy = DmDmaCacheUnknown;
+    oserr_t               status;
+
+    if (host == NULL || host->Tree == NULL) {
+        return OS_ENOENT;
+    }
+
+    status = FdtPlatformTranslatedDma(host->Tree, childNode, &phandle, &cachePolicy);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = FdtPlatformIommuGroup(host->Tree, childNode, &iommuPhandle);
+    if (status == OS_ENOENT) {
+        return OS_ENOTSUPPORTED;
+    }
+    if (status != OS_EOK) {
+        return status;
+    }
+    return iommuPhandle != 0 ? OS_EOK : OS_ENOTSUPPORTED;
+}
+
+oserr_t
+Rp1DescribeTranslatedDma(
+    _In_  const struct Rp1Child* child,
+    _Out_ DmDmaDescription_t*    description)
+{
+    const struct Rp1Bus*   bus;
+    const struct Rp1Child* other;
+    DmDmaDescription_t     result = { 0 };
+    uint32_t               phandle = 0;
+    uint32_t               iommuPhandle = 0;
+    enum DmDmaCachePolicy  cachePolicy = DmDmaCacheUnknown;
+    oserr_t                status;
+
+    if (child == NULL || description == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    bus = child->Bus;
+    if (bus == NULL || bus->Host == NULL || bus->Host->Tree == NULL) {
+        return OS_ENOENT;
+    }
+
+    status = FdtPlatformTranslatedDma(
+        bus->Host->Tree,
+        child->Firmware.NodeOffset,
+        &phandle,
+        &cachePolicy
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = FdtPlatformIommuGroup(bus->Host->Tree, child->Firmware.NodeOffset, &iommuPhandle);
+    if (status == OS_ENOENT) {
+        return OS_ENOTSUPPORTED;
+    } else if (status != OS_EOK) {
+        ERROR("Rp1DescribeTranslatedDma: child %u FdtPlatformIommuGroup failed: %u",
+              child->Firmware.NodeOffset, status);
+        return status;
+    }
+    
+    if (iommuPhandle == 0) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (bus->Parent == NULL || bus->Parent->DeviceId == UUID_INVALID ||
+        child->DeviceId == UUID_INVALID) {
+        return OS_EBUSY;
+    }
+
+    // All RP1 children sharing one #iommu-cells = <0> IOMMU form one shared
+    // domain. HostId stays the RP1 PCI function's registry ID, matching direct
+    // RP1 children.
+    result.HostId = bus->Parent->DeviceId;
+    result.RouteKind = DmDmaRouteKindTranslated;
+    result.RequesterKind = DmDmaRequesterDeviceTree;
+    result.Segment = 0;
+    result.RequesterId = phandle;
+    result.AddressLimit = UINT64_MAX;
+    result.CachePolicy = cachePolicy;
+
+    for (other = bus->Children; other != NULL; other = other->Next) {
+        uint32_t              otherIommu = 0;
+        uint32_t              otherPhandle = 0;
+        enum DmDmaCachePolicy otherPolicy = DmDmaCacheUnknown;
+
+        if (other == child) {
+            continue;
+        }
+
+        status = FdtPlatformIommuGroup(bus->Host->Tree, other->Firmware.NodeOffset, &otherIommu);
+        if (status == OS_ENOENT || (status == OS_EOK && otherIommu != iommuPhandle)) {
+            continue;
+        }
+        if (status != OS_EOK) {
+            ERROR("Rp1DescribeTranslatedDma: sibling %u group check failed: %u",
+                  other->Firmware.NodeOffset, status);
+            return status;
+        }
+
+        if (other->DeviceId == UUID_INVALID) {
+            return OS_EBUSY;
+        }
+
+        status = FdtPlatformTranslatedDma(
+            bus->Host->Tree,
+            other->Firmware.NodeOffset,
+            &otherPhandle,
+            &otherPolicy
+        );
+        if (status != OS_EOK) {
+            ERROR("Rp1DescribeTranslatedDma: sibling %u translated DMA failed: %u",
+                  other->Firmware.NodeOffset, status);
+            return status;
+        }
+
+        if (otherPolicy != cachePolicy) {
+            ERROR("Rp1DescribeTranslatedDma: sibling %u cache policy %u disagrees with %u",
+                  other->Firmware.NodeOffset, otherPolicy, cachePolicy);
+            return OS_ENOTSUPPORTED;
+        }
+
+        status = FdtPlatformAddGroupMember(&result, child->DeviceId, other->DeviceId, otherPhandle);
+        if (status != OS_EOK) {
+            ERROR("Rp1DescribeTranslatedDma: adding sibling %u to child %u failed: %u",
+                  other->Firmware.NodeOffset, child->Firmware.NodeOffset, status);
+            return status;
+        }
+    }
+
+    *description = result;
     return OS_EOK;
 }

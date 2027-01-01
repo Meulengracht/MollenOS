@@ -23,10 +23,10 @@
 #include "domain_layout.h"
 
 // Works out the last address of Bounds: addressLimit rounded down so the
-// range ends on a granule. Returns false if no granule fits above
-// DMA_DOMAIN_FIRST_ADDRESS.
+// range ends on a granule. Returns false if no granule fits at or above first.
 static bool
 __BoundsLast(
+    _In_  uint64_t  first,
     _In_  uint64_t  addressLimit,
     _Out_ uint64_t* lastOut)
 {
@@ -43,7 +43,7 @@ __BoundsLast(
         last = (addressLimit & ~mask) - 1;
     }
 
-    if (last < DMA_DOMAIN_FIRST_ADDRESS + mask) {
+    if (first > UINT64_MAX - mask || last < first + mask) {
         return false;
     }
 
@@ -128,6 +128,7 @@ __AddReservedInBounds(
 oserr_t
 DMADomainLayoutBuild(
     _In_  uint64_t                       id,
+    _In_  uint64_t                       addressBase,
     _In_  uint64_t                       addressLimit,
     _In_  const struct PciAddressWindow* windows,
     _In_  uint32_t                       windowCount,
@@ -144,10 +145,13 @@ DMADomainLayoutBuild(
     if (layoutOut == NULL || (windows == NULL && windowCount != 0) ||
         (unitRanges == NULL && unitRangeCount != 0) ||
         (firmwareRanges == NULL && firmwareRangeCount != 0) ||
-        id == 0 || (id & DMA_DOMAIN_REQUESTER_GROUP_BIT) != 0) {
-        ERROR("DMADomainLayoutBuild: invalid domain ID %llu, windows %p, unit ranges %p, firmware ranges %p "
-              "or output %p",
-              (unsigned long long)id, (const void*)windows, (const void*)unitRanges,
+        id == 0 || (id & DMA_DOMAIN_REQUESTER_GROUP_BIT) != 0 ||
+        (addressBase & mask) != 0 ||
+        addressBase > UINT64_MAX - DMA_DOMAIN_FIRST_ADDRESS) {
+        ERROR("DMADomainLayoutBuild: invalid domain ID %llu, base 0x%llx, windows %p, unit ranges %p, "
+              "firmware ranges %p or output %p",
+              (unsigned long long)id, (unsigned long long)addressBase,
+              (const void*)windows, (const void*)unitRanges,
               (const void*)firmwareRanges, (void*)layoutOut);
         return OS_EINVALPARAMS;
     }
@@ -155,11 +159,11 @@ DMADomainLayoutBuild(
     memset(&layout, 0, sizeof(layout));
     layout.AddressLimit = addressLimit;
     layout.RequesterGroup = id | DMA_DOMAIN_REQUESTER_GROUP_BIT;
-    layout.Bounds.First = DMA_DOMAIN_FIRST_ADDRESS;
-    if (!__BoundsLast(addressLimit, &layout.Bounds.Last)) {
+    layout.Bounds.First = addressBase + DMA_DOMAIN_FIRST_ADDRESS;
+    if (!__BoundsLast(layout.Bounds.First, addressLimit, &layout.Bounds.Last)) {
         ERROR("DMADomainLayoutBuild: address limit 0x%llx of domain %llu leaves no room above 0x%llx",
               (unsigned long long)addressLimit, (unsigned long long)id,
-              (unsigned long long)DMA_DOMAIN_FIRST_ADDRESS);
+              (unsigned long long)layout.Bounds.First);
         return OS_ENOTSUPPORTED;
     }
 

@@ -44,7 +44,7 @@
 #define DMA_IOMMU_PAGE_TABLE_LEVEL_BITS     9U
 #define DMA_IOMMU_PAGE_TABLE_MIN_LEVEL_BITS 9U
 #define DMA_IOMMU_PAGE_TABLE_MAX_LEVEL_BITS 10U
-#define DMA_IOMMU_PAGE_TABLE_MAX_LEAF_SIZES 2U
+#define DMA_IOMMU_PAGE_TABLE_MAX_LEAF_SIZES 3U
 
 // The fewest and the most levels a format can have. With 9 bits per level, 3
 // levels translate 39 bits of device address, 4 levels 48 bits, 5 levels 57
@@ -90,11 +90,12 @@
  * kind decides the memory type of the page: cached normal memory for
  * DMAIOMMUPageRam, uncached device memory for DMAIOMMUPageDeviceRegister.
  *
- * LeafSizeCount and LeafSizes optionally name up to two larger contiguous
+ * LeafSizeCount and LeafSizes optionally name up to three larger contiguous
  * page sizes (strictly descending powers of two, between 8 KiB and one full
- * leaf table). When LeafSizeCount is nonzero, EncodeLeafSized is required and
- * receives the chosen hint size for aligned contiguous runs within an extent,
- * or DMA_IOMMU_PAGE_SIZE otherwise. Every 4 KiB leaf entry is still written.
+ * leaf table, for example 4 MiB, 1 MiB and 64 KiB on BCM2712). When
+ * LeafSizeCount is nonzero, EncodeLeafSized is required and receives the chosen
+ * hint size for aligned contiguous runs within an extent, or
+ * DMA_IOMMU_PAGE_SIZE otherwise. Every 4 KiB leaf entry is still written.
  *
  * IsTable returns true when entry, found at depth level, links a next table.
  * GetAddress returns the physical address of the table that entry links.

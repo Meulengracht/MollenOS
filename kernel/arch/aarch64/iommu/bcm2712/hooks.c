@@ -127,6 +127,7 @@ ArchIommuDiscover(void)
 
         description.RegisterBase = discovered->RegisterBase;
         description.RegisterLength = discovered->RegisterLength;
+        description.IovaOffset = discovered->IovaOffset;
         description.Cache = discovered->CacheIndex != UINT32_MAX ?
                             &g_caches[discovered->CacheIndex] : NULL;
         description.SiblingCount = discovered->SiblingCount;
@@ -241,7 +242,8 @@ ArchIommuResolveDeviceTree(
 
     routeOut->Unit = backend;
     routeOut->HardwareID = 0;
-    routeOut->AddressLimit = BCM2712_IOMMU_ADDRESS_LIMIT;
+    routeOut->AddressBase = g_discovery.Units[unitIndex].IovaOffset;
+    routeOut->AddressLimit = g_discovery.Units[unitIndex].IovaOffset + BCM2712_IOMMU_ADDRESS_LIMIT;
     routeOut->CachePolicy = policy;
     return OS_EOK;
 }

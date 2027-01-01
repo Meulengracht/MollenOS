@@ -32,6 +32,77 @@
 // Raspberry Pi 4 tree gives the SD host one range.
 #define __DMA_LOG_RANGES 4U
 
+// Collects sibling platform entries on the same bus that share an
+// "#iommu-cells = <0>" IOMMU with entry. Every sibling must already carry a
+// registry ID and agree on cache policy so one shared domain can serve them.
+static oserr_t
+__PlatformCollectIommuGroupLocked(
+    _In_    struct PlatformEntry* entry,
+    _In_    uint32_t              iommuPhandle,
+    _InOut_ DmDmaDescription_t*   description)
+{
+    struct PlatformEntry* other;
+    oserr_t               status;
+
+    if (entry->DeviceId == UUID_INVALID || entry->Bus == NULL) {
+        TRACE("__PlatformCollectIommuGroupLocked: node %u is not registered yet",
+              entry->Firmware.FirmwareNode);
+        return OS_EBUSY;
+    }
+
+    for (other = entry->Bus->Entries; other != NULL; other = other->Next) {
+        uint32_t              otherIommu = 0;
+        uint32_t              otherPhandle = 0;
+        enum DmDmaCachePolicy otherPolicy = DmDmaCacheUnknown;
+
+        if (other == entry || other->IsBus) {
+            continue;
+        }
+
+        status = FdtPlatformIommuGroup(entry->Bus->Tree, other->Firmware.FirmwareNode, &otherIommu);
+        if (status == OS_ENOENT || (status == OS_EOK && otherIommu != iommuPhandle)) {
+            continue;
+        }
+        if (status != OS_EOK) {
+            ERROR("__PlatformCollectIommuGroupLocked: node %u group check failed: %u",
+                  other->Firmware.FirmwareNode, status);
+            return status;
+        }
+
+        if (other->DeviceId == UUID_INVALID) {
+            TRACE("__PlatformCollectIommuGroupLocked: sibling node %u is not registered yet",
+                  other->Firmware.FirmwareNode);
+            return OS_EBUSY;
+        }
+
+        status = FdtPlatformTranslatedDma(
+            entry->Bus->Tree,
+            other->Firmware.FirmwareNode,
+            &otherPhandle,
+            &otherPolicy
+        );
+        if (status != OS_EOK) {
+            ERROR("__PlatformCollectIommuGroupLocked: sibling node %u translated DMA failed: %u",
+                  other->Firmware.FirmwareNode, status);
+            return status;
+        }
+
+        if (otherPolicy != description->CachePolicy) {
+            ERROR("__PlatformCollectIommuGroupLocked: node %u cache policy %u disagrees with %u",
+                  other->Firmware.FirmwareNode, otherPolicy, description->CachePolicy);
+            return OS_ENOTSUPPORTED;
+        }
+
+        status = FdtPlatformAddGroupMember(description, entry->DeviceId, other->DeviceId, otherPhandle);
+        if (status != OS_EOK) {
+            ERROR("__PlatformCollectIommuGroupLocked: adding sibling node %u to node %u failed: %u",
+                  other->Firmware.FirmwareNode, entry->Firmware.FirmwareNode, status);
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
 // Caller must hold Bus->Lock on a registered bus that is not being removed.
 // Reads static DMA ranges from the device tree without preparing hardware.
 static oserr_t
@@ -41,6 +112,7 @@ __PlatformDescribeDmaLocked(
 {
     DmDmaDescription_t    result = { 0 };
     uint32_t              phandle = 0;
+    uint32_t              iommuPhandle = 0;
     enum DmDmaCachePolicy cachePolicy = DmDmaCacheUnknown;
     oserr_t               status;
 
@@ -60,9 +132,23 @@ __PlatformDescribeDmaLocked(
         result.RequesterId = phandle;
         result.AddressLimit = UINT64_MAX;
         result.CachePolicy = cachePolicy;
+
+        status = FdtPlatformIommuGroup(entry->Bus->Tree, entry->Firmware.FirmwareNode, &iommuPhandle);
+        if (status != OS_EOK && status != OS_ENOENT) {
+            ERROR("__PlatformDescribeDmaLocked: node %u FdtPlatformIommuGroup failed: %u",
+                  entry->Firmware.FirmwareNode, status);
+            return status;
+        }
+        if (status == OS_EOK && iommuPhandle != 0) {
+            status = __PlatformCollectIommuGroupLocked(entry, iommuPhandle, &result);
+            if (status != OS_EOK) {
+                return status;
+            }
+        }
         *description = result;
         return OS_EOK;
     }
+
     if (status != OS_ENOENT) {
         ERROR("__PlatformDescribeDmaLocked: node %u FdtPlatformTranslatedDma failed: %u",
               entry->Firmware.FirmwareNode, status);
@@ -86,6 +172,7 @@ __PlatformDescribeDmaLocked(
         TRACE("__PlatformDescribeDmaLocked: node %u is not registered yet", entry->Firmware.FirmwareNode);
         return OS_EBUSY;
     }
+    
     result.HostId = entry->DeviceId;
     result.AddressLimit = UINT64_MAX;
     // Treat the path as non-coherent until we can check cache coherency along

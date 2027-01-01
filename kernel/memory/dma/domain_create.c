@@ -44,6 +44,9 @@ typedef struct __DomainCreateWork {
     OSDmaDomainParameters_t   Parameters;
     uint32_t                  HardwareIDs[DMA_MANAGER_MAX_ATTACHMENTS];
     uint32_t                  HardwareIDCount;
+    // Per-requester hardware IDs preserved in request order for logging,
+    // because Device Tree requesters behind a single unit may share one ID.
+    uint32_t                  RequesterHardwareIDs[DMA_DOMAIN_MAX_MEMBERS];
     enum SHMDeviceCachePolicy CachePolicy;
     DMADomainLayout_t         Layout;
     uint64_t                  DoorbellPages[DMA_DOMAIN_MAX_MEMBERS];
@@ -397,15 +400,33 @@ __ValidateWindows(
 // must lead to the same unit, because one domain is one address space on one
 // unit. limitOut is the lowest of the caller's limit and the limit of every
 // route.
+// Appends hardwareID to work->HardwareIDs unless it is already recorded.
+// Used only for Device Tree requesters, where multiple devices behind one
+// #iommu-cells = <0> unit legitimately share hardware ID 0.
+static void
+__AddUniqueHardwareID(
+    _InOut_ __DomainCreateWork_t* work,
+    _In_    uint32_t              hardwareID)
+{
+    for (uint32_t i = 0; i < work->HardwareIDCount; i++) {
+        if (work->HardwareIDs[i] == hardwareID) {
+            return;
+        }
+    }
+    work->HardwareIDs[work->HardwareIDCount++] = hardwareID;
+}
+
 static oserr_t
 __ResolveRequesters(
     _InOut_ __DomainCreateWork_t* work,
     _Out_   DMAIOMMUUnit_t**      unitOut,
+    _Out_   uint64_t*             addressBaseOut,
     _Out_   uint64_t*             limitOut)
 {
     const OSDmaDomainParameters_t* parameters = &work->Parameters;
     DMAIOMMUUnit_t*                unit = NULL;
     enum SHMDeviceCachePolicy      cachePolicy = SHMDeviceCacheUnknown;
+    uint64_t                       addressBase = 0;
     uint64_t                       limit = parameters->AddressLimit;
     oserr_t                        status;
 
@@ -447,10 +468,12 @@ __ResolveRequesters(
         work->HardwareIDCount = hardwareIDCount;
         work->CachePolicy = cachePolicy;
         *unitOut = unit;
+        *addressBaseOut = 0;
         *limitOut = limit;
         return OS_EOK;
     }
 
+    work->HardwareIDCount = 0;
     for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
         const OSDmaRequester_t* requester = &parameters->Requesters[i];
         DMAIOMMURoute_t         route;
@@ -486,17 +509,32 @@ __ResolveRequesters(
             return OS_ENOTSUPPORTED;
         }
 
+        if (unit != NULL && route.AddressBase != addressBase) {
+            WARNING("__ResolveRequesters: kind %u requester %u:%x address base 0x%llx disagrees with 0x%llx",
+                    requester->Kind, requester->Segment, requester->Id,
+                    (unsigned long long)route.AddressBase, (unsigned long long)addressBase);
+            return OS_ENOTSUPPORTED;
+        }
+
         unit = route.Unit;
         cachePolicy = route.CachePolicy;
-        work->HardwareIDs[i] = route.HardwareID;
+        addressBase = route.AddressBase;
+        work->RequesterHardwareIDs[i] = route.HardwareID;
+        // Keep duplicate PCI hardware IDs so domain creation rejects them.
+        // Device Tree devices behind one #iommu-cells = <0> unit share ID 0.
+        if (requester->Kind == DMA_REQUESTER_DEVICE_TREE) {
+            __AddUniqueHardwareID(work, route.HardwareID);
+        } else {
+            work->HardwareIDs[work->HardwareIDCount++] = route.HardwareID;
+        }
         if (route.AddressLimit < limit) {
             limit = route.AddressLimit;
         }
     }
 
-    work->HardwareIDCount = parameters->RequesterCount;
     work->CachePolicy = cachePolicy;
     *unitOut = unit;
+    *addressBaseOut = addressBase;
     *limitOut = limit;
     return OS_EOK;
 }
@@ -699,7 +737,7 @@ __LogCreatedDomain(
         for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
             DEBUG("__LogCreatedDomain: domain %llu requester %u:%04x has hardware ID 0x%x",
                   (unsigned long long)id, parameters->Requesters[i].Segment, parameters->Requesters[i].Id,
-                  work->HardwareIDs[i]);
+                  work->RequesterHardwareIDs[i]);
         }
     }
 
@@ -722,6 +760,7 @@ __ValidateAndResolveDomain(
     const DMAIOMMUReservedRange_t* unitRanges;
     uint32_t                       unitRangeCount;
     uint64_t                       domainID = 0;
+    uint64_t                       addressBase = 0;
     uint64_t                       limit;
     oserr_t                        status;
 
@@ -758,7 +797,7 @@ __ValidateAndResolveDomain(
         return status;
     }
 
-    status = __ResolveRequesters(work, &unit, &limit);
+    status = __ResolveRequesters(work, &unit, &addressBase, &limit);
     if (status != OS_EOK) {
         WARNING("DMAManagerPrepareDomain: domain %llu of manager %u has no usable IOMMU route: %u",
                 (unsigned long long)domainID, manager->ID, status);
@@ -787,6 +826,7 @@ __ValidateAndResolveDomain(
 
     status = DMADomainLayoutBuild(
         domainID,
+        addressBase,
         limit,
         &work->Parameters.Windows[0],
         work->Parameters.WindowCount,

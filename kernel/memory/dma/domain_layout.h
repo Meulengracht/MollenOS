@@ -51,10 +51,10 @@
  *
  * AddressLimit is the highest device address (inclusive) that any member may
  * use. Bounds is the part of the address space that addresses are handed out
- * from: it starts at DMA_DOMAIN_FIRST_ADDRESS and ends at AddressLimit,
- * rounded down to a granule. The first ReservedCount entries of Reserved are
- * ranges inside Bounds that are never handed out. They are sorted, granule
- * aligned and do not overlap. RequesterGroup is the domain ID with
+ * from: it starts at addressBase + DMA_DOMAIN_FIRST_ADDRESS and ends at
+ * AddressLimit, rounded down to a granule. The first ReservedCount entries of
+ * Reserved are ranges inside Bounds that are never handed out. They are sorted,
+ * granule aligned and do not overlap. RequesterGroup is the domain ID with
  * DMA_DOMAIN_REQUESTER_GROUP_BIT set.
  */
 typedef struct DMADomainLayout {
@@ -90,6 +90,11 @@ typedef struct DMADomainLayout {
  *
  * @param id             Domain ID from DMAManagerAllocateDomainID. It must be
  *                       nonzero and must not have DMA_DOMAIN_REQUESTER_GROUP_BIT set.
+ * @param addressBase    Lowest device address in the translated window, aligned
+ *                       to DMA_DOMAIN_GRANULE. Use 0 when the window starts at
+ *                       device address 0. Bounds starts at
+ *                       addressBase + DMA_DOMAIN_FIRST_ADDRESS so the first
+ *                       megabyte of the window stays unmapped.
  * @param addressLimit   Lowest of the limits that apply: the one the device
  *                       manager asked for and the one of every route.
  * @param windows        Memory windows of the PCI roots, in bus addresses.
@@ -105,14 +110,15 @@ typedef struct DMADomainLayout {
  * @param firmwareRangeCount Number of entries in firmwareRanges. It can be 0.
  * @param layoutOut      Receives the settings on success. Unchanged on failure.
  * @return OS_EOK on success. OS_EINVALPARAMS for a NULL output, a NULL list
- *         with a nonzero count, an invalid ID or an invalid window.
- *         OS_ENOTSUPPORTED if addressLimit leaves no granule above
- *         DMA_DOMAIN_FIRST_ADDRESS, or if more than DMA_DOMAIN_MAX_RESERVED
- *         ranges remain after merging.
+ *         with a nonzero count, an invalid ID, an unaligned or overflowing
+ *         addressBase, or an invalid window. OS_ENOTSUPPORTED if addressLimit
+ *         leaves no granule above addressBase + DMA_DOMAIN_FIRST_ADDRESS, or
+ *         if more than DMA_DOMAIN_MAX_RESERVED ranges remain after merging.
  */
 KERNELAPI oserr_t KERNELABI
 DMADomainLayoutBuild(
     _In_  uint64_t                       id,
+    _In_  uint64_t                       addressBase,
     _In_  uint64_t                       addressLimit,
     _In_  const struct PciAddressWindow* windows,
     _In_  uint32_t                       windowCount,

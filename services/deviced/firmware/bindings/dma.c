@@ -583,6 +583,8 @@ FdtPlatformTranslatedDma(
     _Out_ enum DmDmaCachePolicy* cachePolicyOut)
 {
     const struct FdtResources* resource;
+    const uint8_t*             iommus;
+    uint32_t                   iommusLength = 0;
     uint32_t                   length;
     bool                       hasIommu;
 
@@ -596,8 +598,8 @@ FdtPlatformTranslatedDma(
         return OS_ENOENT;
     }
 
-    hasIommu = FdtProperty(&resource->View, "iommus", &length) != NULL ||
-               FdtProperty(&resource->View, "iommu-map", &length) != NULL;
+    iommus = FdtProperty(&resource->View, "iommus", &iommusLength);
+    hasIommu = iommus != NULL || FdtProperty(&resource->View, "iommu-map", &length) != NULL;
     if (!hasIommu) {
         return OS_ENOENT;
     }
@@ -609,6 +611,11 @@ FdtPlatformTranslatedDma(
     if (resource->Malformed || resource->ParentMalformed) {
         ERROR("FdtPlatformTranslatedDma: node %u or parent is malformed", node);
         return OS_EINVALPARAMS;
+    }
+
+    if (iommus != NULL && (iommusLength < 4 || (iommusLength % 4) != 0)) {
+        ERROR("FdtPlatformTranslatedDma: node %u has malformed iommus length %u", node, iommusLength);
+        return OS_ENOTSUPPORTED;
     }
 
     if (__DmaNodeIsPci(resource) ||
@@ -626,5 +633,109 @@ FdtPlatformTranslatedDma(
     *phandleOut = resource->Phandle;
     *cachePolicyOut = FdtProperty(&resource->View, "dma-coherent", &length) != NULL ?
                       DmDmaCacheCoherent : DmDmaCacheNonCoherent;
+    return OS_EOK;
+}
+
+oserr_t
+FdtPlatformIommuGroup(
+    _In_  const struct FdtTree* tree,
+    _In_  uint32_t              node,
+    _Out_ uint32_t*             iommuPhandleOut)
+{
+    const struct FdtResources* resource;
+    struct FdtResources        target;
+    const uint8_t*             iommus;
+    const uint8_t*             cells;
+    uint32_t                   length;
+    uint32_t                   targetPhandle;
+    oserr_t                    status;
+
+    if (tree == NULL || iommuPhandleOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    *iommuPhandleOut = 0;
+    resource = FdtTreeNode(tree, node);
+    if (resource == NULL) {
+        return OS_ENOENT;
+    }
+
+    iommus = FdtProperty(&resource->View, "iommus", &length);
+    if (iommus == NULL || length != 4) {
+        return OS_ENOENT;
+    }
+
+    targetPhandle = FdtReadBe32(iommus);
+    if (targetPhandle == 0 || targetPhandle == UINT32_MAX) {
+        ERROR("FdtPlatformIommuGroup: node %u has invalid iommus phandle %u", node, targetPhandle);
+        return OS_ENOTSUPPORTED;
+    }
+
+    status = FdtFindResources(tree, targetPhandle, &target);
+    if (status == OS_ENOENT) {
+        return OS_ENOENT;
+    }
+    if (status != OS_EOK) {
+        ERROR("FdtPlatformIommuGroup: node %u target iommu %u lookup failed: %u",
+              node, targetPhandle, status);
+        return status;
+    }
+
+    cells = FdtProperty(&target.View, "#iommu-cells", &length);
+    if (cells == NULL || length != 4 || FdtReadBe32(cells) != 0) {
+        return OS_ENOENT;
+    }
+
+    if (target.Disabled || target.ParentDisabled || target.Malformed || target.ParentMalformed) {
+        ERROR("FdtPlatformIommuGroup: node %u target iommu %u is disabled or malformed",
+              node, targetPhandle);
+        return OS_ENOTSUPPORTED;
+    }
+
+    *iommuPhandleOut = targetPhandle;
+    return OS_EOK;
+}
+
+oserr_t
+FdtPlatformAddGroupMember(
+    _InOut_ DmDmaDescription_t* description,
+    _In_    uuid_t              selfDevice,
+    _In_    uuid_t              peerDevice,
+    _In_    uint32_t            peerPhandle)
+{
+    uint32_t insertAt;
+
+    if (description == NULL || peerDevice == UUID_INVALID || peerDevice == selfDevice ||
+        peerPhandle == 0 || peerPhandle == UINT32_MAX ||
+        peerPhandle == description->RequesterId) {
+        return OS_EINVALPARAMS;
+    }
+
+    for (uint32_t i = 0; i < description->OtherMemberCount; i++) {
+        if (description->OtherMembers[i].DeviceId == peerDevice ||
+            description->OtherMembers[i].RequesterId == peerPhandle) {
+            return OS_EINVALPARAMS;
+        }
+    }
+
+    if (description->OtherMemberCount >= DM_DMA_MAX_OTHER_MEMBERS) {
+        ERROR("FdtPlatformAddGroupMember: device %u exceeds %u other group members",
+              selfDevice, DM_DMA_MAX_OTHER_MEMBERS);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Keep OtherMembers sorted by ascending phandle so every member of the
+    // group builds an identical request list regardless of discovery order.
+    insertAt = description->OtherMemberCount;
+    while (insertAt > 0 && description->OtherMembers[insertAt - 1].RequesterId > peerPhandle) {
+        description->OtherMembers[insertAt] = description->OtherMembers[insertAt - 1];
+        insertAt--;
+    }
+
+    description->OtherMembers[insertAt] = (DmDmaMember_t) {
+        .DeviceId = peerDevice,
+        .RequesterId = peerPhandle
+    };
+    description->OtherMemberCount++;
     return OS_EOK;
 }

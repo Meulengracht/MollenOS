@@ -91,8 +91,9 @@ typedef struct BCM2712Invalidation {
 } BCM2712Invalidation_t;
 
 typedef struct BCM2712Mapping {
-    DMAIOMMUTableMapping_t Base;
-    BCM2712Invalidation_t  Invalidation;
+    DMAIOMMUTableMapping_t  Base;
+    DMAIOMMUMappingConfig_t TranslatedConfig;
+    BCM2712Invalidation_t   Invalidation;
 } BCM2712Mapping_t;
 
 typedef struct BCM2712Connection {
